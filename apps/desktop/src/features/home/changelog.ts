@@ -24,6 +24,14 @@ export const changelogKey = (e: Pick<ChangeEntry, 'date' | 'time' | 'title'>) =>
 
 export const CHANGELOG: ChangeEntry[] = [
   {
+    date: '2026-12-04',
+    time: '21:00',
+    kind: 'correção',
+    icon: 'microphone',
+    title: 'Fim do chiado constante de quem teve o fone ou a internet reconectando',
+    body: 'Quando o fone sem fio de alguém desligava e voltava, ou a internet caía e a chamada reconectava sozinha, o microfone dessa pessoa podia ficar aberto direto: todo mundo ouvia o ruído de fundo dela, um chiado sem parar, mesmo com ela calada. Em alguns casos acontecia o contrário e o microfone parava de mandar a voz. Agora a detecção de voz volta a funcionar logo depois da reconexão. A correção vale quando quem tem o microfone aberto atualizar o app.',
+  },
+  {
     date: '2026-11-27',
     time: '21:00',
     kind: 'correção',

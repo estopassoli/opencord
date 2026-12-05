@@ -34,6 +34,7 @@ import {
   Room,
   RoomEvent,
   Track,
+  TrackEvent,
   type VideoCodec,
 } from 'livekit-client';
 import { RNNOISE, RnnoiseProcessor } from './noise';
@@ -166,6 +167,10 @@ export class VoiceEngine {
   /** fala local medida aqui mesmo (40 ms): o indicador da SFU chega com ~0,5 s de atraso */
   private localLoud = false;
   private vadClone: MediaStreamTrack | null = null;
+  /** microfone já ligado com VAD nesta conexão: daí em diante, reinício da trilha refaz o VAD (ver resyncMic) */
+  private micReady = false;
+  /** trilha do microfone cujo evento Restarted está sendo ouvido */
+  private watchedMic: { track: LocalTrackPublication['track']; off: () => void } | null = null;
   private watching = new Set<string>();
   /** gravando a chamada (ADR-0023): recebe todas as transmissões, mesmo as que eu não estou assistindo */
   private recordAll = false;
@@ -253,6 +258,7 @@ export class VoiceEngine {
       await this.applyNoiseFilter();
       await this.applyMic();
       this.startVad();
+      this.micReady = true;
     }
     this.applyDeafen();
     this.startStats();
@@ -326,6 +332,9 @@ export class VoiceEngine {
     this.intentional = true;
     this.stopKeepAlive();
     await this.stopStream().catch(() => undefined);
+    this.micReady = false;
+    this.watchedMic?.off();
+    this.watchedMic = null;
     this.stopVad();
     if (this.statsTimer) clearInterval(this.statsTimer);
     this.statsTimer = null;
@@ -465,7 +474,14 @@ export class VoiceEngine {
       })
       .on(RoomEvent.TrackMuted, emit)
       .on(RoomEvent.TrackUnmuted, emit)
-      .on(RoomEvent.LocalTrackPublished, emit)
+      .on(RoomEvent.LocalTrackPublished, (pub: LocalTrackPublication) => {
+        // reconexão completa: o livekit-client despublica, reinicia e republica o microfone sozinho
+        if (pub.source === Track.Source.Microphone && pub.track) {
+          this.watchMicRestarts(pub.track);
+          this.resyncMic();
+        }
+        emit();
+      })
       .on(RoomEvent.LocalTrackUnpublished, (pub: LocalTrackPublication) => {
         if (pub.source === Track.Source.ScreenShare && this.screen) this.cb.onStreamEnded();
         emit();
@@ -568,6 +584,30 @@ export class VoiceEngine {
     } catch (e) {
       console.warn('supressão de ruído (RNNoise) indisponível', e);
     }
+  }
+
+  /**
+   * O livekit-client reinicia o microfone sozinho: fone sem fio que desliga e volta (a trilha acaba e ele pega o padrão
+   * do Windows), reconexão completa (despublica, reinicia e republica) ou desmutar depois de trocar de dispositivo. Com
+   * o RNNoise, a trilha publicada passa a ser outra e nasce ligada, e o VAD seguia medindo a cópia da antiga, já muda: o
+   * gate nunca mais fechava e todos ouviam o ruído de fundo da pessoa sem parar (relato real: chiado na chamada que
+   * sumia ao silenciar uma pessoa). Se o gate estava aberto na hora, o contrário: fechava e o microfone morria.
+   */
+  private watchMicRestarts(track: LocalTrackPublication['track']) {
+    if (!track || this.watchedMic?.track === track) return;
+    this.watchedMic?.off();
+    const onRestarted = () => this.resyncMic();
+    track.on(TrackEvent.Restarted, onRestarted);
+    this.watchedMic = { track, off: () => track.off(TrackEvent.Restarted, onRestarted) };
+  }
+
+  /** Refaz o VAD sobre a trilha atual do microfone e reaplica o gate (ver watchMicRestarts). */
+  private resyncMic() {
+    // ainda ligando (o connect faz isso no fim) ou fora da sala no meio da republicação (o LocalTrackPublished refaz)
+    if (!this.micReady || !this.micTrack) return;
+    this.note('mic-restarted');
+    this.startVad();
+    void this.applyMic();
   }
 
   /** Mede o nível do microfone: abre o gate no modo VAD e acende o próprio indicador de fala sem esperar a SFU. */
