@@ -93,7 +93,7 @@ A instância pública é de uso livre e sem garantias. As chamadas são criptogr
 
 ### Go Live
 
-<img src="docs/readme/golive.webp" alt="Transmissão de tela de um jogo em foco, assistida por outra pessoa no canal de voz" width="100%">
+<img src="docs/readme/golive.webp" alt="Transmissão de tela de um jogo em foco, assistida pela turma no canal de voz" width="100%">
 
 - Transmita um monitor ou uma janela. Quem está na sala clica em "Assistir".
 - Uma transmissão em foco, duas lado a lado, numa janela separada ou em tela cheia.
