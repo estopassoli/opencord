@@ -32,6 +32,10 @@ import { remoteControl, useRemote } from '../../voice/remote-control';
 
 const NO_MEMBERS: Member[] = [];
 
+/** "3,2 Mb/s": uma casa decimal, com vírgula */
+const mbps = (kbps: number) =>
+  `${(kbps / 1000).toLocaleString('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} Mb/s`;
+
 /** Palco do canal de voz: grade de participantes, câmeras e streams (Go Live) com destaque e tela cheia. */
 /**
  * `serverId` null = chamada privada (ADR-0038): `channelId` é o id da conversa; sem gravação, atividades, música,
@@ -302,12 +306,12 @@ function LiveBadge({ focus }: { focus: ParticipantView | null }) {
       : stats.degradation
         ? `sob pressão: ${stats.degradation}`
         : null,
-    stats.kbps !== null ? `${(stats.kbps / 1000).toFixed(1)} Mb/s` : null,
+    stats.kbps !== null ? mbps(stats.kbps) : null,
     stats.transport ? `conexão ${stats.transport}${stats.rttMs !== null ? ` (${stats.rttMs} ms)` : ''}` : null,
     stats.limitation && stats.limitation !== 'none'
       ? `limitado por ${stats.limitation === 'cpu' ? 'CPU' : 'banda'}`
       : null,
-    stats.availableKbps !== null ? `banda de subida estimada: ${(stats.availableKbps / 1000).toFixed(1)} Mb/s` : null,
+    stats.availableKbps !== null ? `banda de subida estimada: ${mbps(stats.availableKbps)}` : null,
     stats.hardware === false
       ? 'codificando pelo processador (sem a placa de vídeo): a live pode perder fps; confira Configurações → Desempenho'
       : null,
@@ -348,7 +352,7 @@ function WatchBadge({ identity }: { identity: string }) {
   const bad = (w.lossPct ?? 0) >= 2 || softDecode;
   const details = [
     `Recebendo ${w.width}×${w.height} · ${w.fps ?? '–'} fps${w.codec ? ` · ${w.codec}` : ''}`,
-    w.kbps !== null ? `${(w.kbps / 1000).toFixed(1)} Mb/s` : null,
+    w.kbps !== null ? mbps(w.kbps) : null,
     w.lossPct !== null ? `perda de pacotes ${w.lossPct}%` : null,
     w.freezes !== null ? `${w.freezes} travada(s)` : null,
     w.dropped ? `${w.dropped} quadro(s) descartado(s)` : null,
@@ -369,7 +373,7 @@ function WatchBadge({ identity }: { identity: string }) {
     >
       <span className="live-badge-q">
         <Icon name="signal" size={14} />
-        {w.height}p {w.fps ?? '–'} FPS{w.kbps !== null ? ` · ${(w.kbps / 1000).toFixed(1)} Mb/s` : ''}
+        {w.height}p {w.fps ?? '–'} FPS{w.kbps !== null ? ` · ${mbps(w.kbps)}` : ''}
         {bad ? <Icon name="warning" size={14} /> : null}
       </span>
       <span className="live-pill">AO VIVO</span>

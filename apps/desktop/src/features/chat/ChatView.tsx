@@ -343,7 +343,7 @@ export function ChatView({ target }: { target: ChatTarget }) {
       >
         {timeline?.loaded && !timeline.nextBefore && (
           <div className="chat-start">
-            <h3>{channel ? `Bem-vindo a #${title}` : title}</h3>
+            <h3>{channel ? `Boas-vindas ao #${title}` : title}</h3>
             <p className="muted">{channel ? 'Este é o começo do canal.' : 'Este é o começo da conversa.'}</p>
           </div>
         )}
