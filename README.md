@@ -3,7 +3,7 @@
 <a href="https://opencord.pro">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/readme/logo-dark.svg">
-    <img src="docs/readme/logo.svg" alt="OpenCord" width="280">
+    <img src="docs/readme/logo.svg" alt="OpenCord" width="240">
   </picture>
 </a>
 
@@ -84,7 +84,7 @@ A instância pública é de uso livre e sem garantias. As chamadas são criptogr
 
 ### Voz
 
-<img src="docs/readme/voz.webp" alt="Canal de voz sala-de-jogos com cinco pessoas na chamada, duas delas com o microfone desligado" width="100%">
+<img src="docs/readme/voz.webp" alt="Canal de voz sala-de-jogos com cinco pessoas na chamada: duas falando, uma com a câmera ligada e duas com o microfone desligado" width="100%">
 
 - Chamadas de voz e vídeo com supressão de ruído, detecção de voz ou aperte para falar (PTT) e volume por pessoa.
 - A chamada reconecta sozinha quando a rede cai por alguns segundos.
