@@ -379,8 +379,9 @@ html[data-layout='vidro'] .channel-row[aria-current='page'] {
   background: var(--vidro-glass-3);
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.12);
 }
+/* a tinta por baixo segura o contraste do texto quando a aurora clareia atrás da caixa */
 html[data-layout='vidro'] .composer {
-  background: var(--vidro-glass-2);
+  background: linear-gradient(var(--vidro-glass-2), var(--vidro-glass-2)), var(--vidro-tint);
   border: 1px solid var(--vidro-line);
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.08);
   border-radius: min(calc(14px * var(--radius-scale, 1)), 18px);
@@ -491,6 +492,17 @@ html[data-layout='vidro'] .tile[data-speaking='true']::after {
     inset 0 0 0 2px var(--speaking),
     inset 0 0 28px color-mix(in srgb, var(--speaking) 30%, transparent);
   animation: vidro-speaking 1.6s ease-in-out infinite;
+}
+/* com câmera, o vídeo cobre o anel do próprio card e sobrava só a pulsação, quase apagada a maior parte do tempo:
+   o anel fixo também vai num pseudo-elemento, acima do vídeo */
+html[data-layout='vidro'] .tile[data-speaking='true']::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 2px var(--speaking);
 }
 
 /* ---------- login ---------- */
@@ -729,6 +741,8 @@ html[data-layout='vidro'] [aria-checked='true'] > .context-check {
 /* painel de voz e player de música dentro da navegação */
 html[data-layout='vidro'] .voice-dock {
   border-bottom: 1px solid var(--vidro-line);
+  /* mesma tinta da caixa de mensagem: o verde de "Voz conectada" perdia contraste com a aurora clara atrás */
+  background: var(--vidro-tint);
 }
 html[data-layout='vidro'] .stage-idle::before,
 html[data-layout='vidro'] .stage-idle::after {
