@@ -258,7 +258,7 @@ function ServerSettingsDashboard({ detail, me, onClose }: { detail: ServerDetail
 
   const myMember = detail.members.find((m) => m.user.id === me.id);
   const topRole = sortRoles(detail.roles).find((r) => !r.isEveryone && myMember?.roleIds.includes(r.id));
-  const myRole = isOwner ? 'Dono do servidor' : (topRole?.name ?? 'Membro');
+  const myRole = isOwner ? 'Responsável pelo servidor' : (topRole?.name ?? 'Membro');
 
   /** ↑/↓/Home/End entre as seções da barra lateral */
   const onNavKey = (e: KeyboardEvent<HTMLElement>) => {

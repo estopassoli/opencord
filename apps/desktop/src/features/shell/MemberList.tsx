@@ -124,8 +124,8 @@ export function MemberList({ serverId }: { serverId: string }) {
                     <VerifiedTag />
                   ) : (
                     detail.ownerId === m.user.id && (
-                      <span className="owner-tag" data-tip="Proprietário">
-                        dono
+                      <span className="owner-tag" data-tip="Responsável pelo servidor">
+                        <Icon name="crown" size={14} label="Responsável pelo servidor" />
                       </span>
                     )
                   )}

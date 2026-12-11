@@ -172,7 +172,7 @@ export function MembersTab({ detail, myId }: { detail: ServerDetail; myId: strin
                         <span className="admin-cell-names">
                           <span className="truncate">
                             {name}
-                            {isOwner && <span className="muted small"> · dono</span>}
+                            {isOwner && <span className="muted small"> · responsável</span>}
                             {isAdmin && <span className="muted small"> · super admin</span>}
                           </span>
                           <span className="muted small truncate">@{m.user.username}</span>
