@@ -11,6 +11,7 @@ allowBuilds:
   '@swc/core': true
   electron: true
   '@livekit/rtc-node': true
-# fast-xml-parser vem pelo AWS SDK (client-s3). 4.5.7 corrige as falhas de DOCTYPE e de expansão de entidades.
+# fast-xml-parser vem pelo AWS SDK (client-s3): 4.5.7 corrige as falhas de DOCTYPE e entidades. cross-spawn vem pelo eslint: 7.1.0 corrige a injeção de comando no Windows.
 overrides:
   fast-xml-parser: 4.5.7
+  cross-spawn: 7.1.0
