@@ -11,3 +11,6 @@ allowBuilds:
   '@swc/core': true
   electron: true
   '@livekit/rtc-node': true
+# fast-xml-parser vem pelo AWS SDK (client-s3). 4.5.7 corrige as falhas de DOCTYPE e de expansão de entidades.
+overrides:
+  fast-xml-parser: 4.5.7
