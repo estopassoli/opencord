@@ -2,7 +2,17 @@ import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // RNNoise de verdade precisa de AudioWorklet (não existe no jsdom); a trilha falsa já se diz processada por ele
-vi.mock('../src/voice/noise', () => ({ RNNOISE: 'rnnoise', RnnoiseProcessor: class {} }));
+vi.mock('../src/voice/noise', () => {
+  const micProcessorName = (denoise: boolean, gate: object | null) =>
+    [denoise ? 'rnnoise' : '', gate ? 'gate' : ''].filter(Boolean).join('+') || null;
+  class MicProcessor {
+    readonly name: string;
+    constructor(readonly options: { denoise: boolean; gate: object | null; onDenoiseFailed(e: unknown): void }) {
+      this.name = micProcessorName(options.denoise, options.gate)!;
+    }
+  }
+  return { MicProcessor, micProcessorName };
+});
 
 /** MediaStreamTrack mínimo: o gate liga/desliga `enabled`; o VAD mede um clone */
 class FakeTrack {
@@ -23,9 +33,20 @@ class FakeMic extends EventEmitter {
   get mediaStreamTrack() {
     return this.current;
   }
+  processor: { name: string } | undefined = { name: 'rnnoise' };
+  /** processadores que não conseguem ligar */
+  broken: string[] = [];
   getProcessor() {
-    return { name: 'rnnoise' };
+    return this.processor;
   }
+  async setProcessor(p: { name: string }) {
+    if (this.broken.some((b) => p.name.includes(b))) throw new Error('não ligou');
+    this.processor = p;
+  }
+  async stopProcessor() {
+    this.processor = undefined;
+  }
+  async restartTrack() {}
   async mute() {
     this.isMuted = true;
   }
@@ -94,6 +115,7 @@ const prefs = {
   noiseSuppression: true,
   autoGainControl: true,
   inputMode: 'vad' as const,
+  vadAuto: false,
   vadThresholdDb: -50,
   inputVolume: 1,
   outputVolume: 1,
@@ -158,5 +180,39 @@ describe('microfone reiniciado pelo livekit-client', () => {
     await vi.advanceTimersByTimeAsync(1000);
     expect(fresh.enabled).toBe(false);
     expect(fresh.clones).toHaveLength(1);
+  });
+});
+
+describe('sensibilidade automática no motor de voz', () => {
+  async function join(broken: string[], onNoiseFilterFailed = vi.fn()) {
+    const { VoiceEngine } = await import('../src/voice/engine');
+    const engine = new VoiceEngine({ ...callbacks, onNoiseFilterFailed }, { ...prefs, vadAuto: true });
+    const connecting = engine.connect('wss://sfu', 'token', { canSpeak: true, selfMute: false, selfDeaf: false });
+    const room = rooms.at(-1)!;
+    room.mic.broken = broken;
+    room.mic.processor = undefined;
+    await connecting;
+    await vi.advanceTimersByTimeAsync(1000);
+    return { engine, room, onNoiseFilterFailed };
+  }
+
+  it('quem corta é o processador: a trilha publicada fica ligada e não há VAD por limite fixo', async () => {
+    const { room } = await join([]);
+    expect(room.mic.processor?.name).toBe('rnnoise+gate');
+    expect(room.mic.current.enabled).toBe(true);
+    expect(room.mic.current.clones).toHaveLength(0);
+  });
+
+  it('se não ligar, volta para o limite fixo e mantém a supressão de ruído', async () => {
+    const { room, onNoiseFilterFailed } = await join(['gate']);
+    expect(room.mic.processor?.name).toBe('rnnoise');
+    expect(room.mic.current.enabled).toBe(false);
+    expect(onNoiseFilterFailed).not.toHaveBeenCalled();
+  });
+
+  it('se a supressão de ruído não ligar, avisa uma vez', async () => {
+    const { room, onNoiseFilterFailed } = await join(['rnnoise', 'gate']);
+    expect(onNoiseFilterFailed).toHaveBeenCalledTimes(1);
+    expect(room.mic.current.enabled).toBe(false);
   });
 });

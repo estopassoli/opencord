@@ -1977,6 +1977,8 @@ export const UserSettingsV1 = z.object({
       outputVolume: z.number().min(0).max(2).default(1),
       inputMode: z.enum(['vad', 'ptt']).default('vad'),
       vadThreshold: z.number().min(-100).max(0).default(-50),
+      /** sensibilidade automática; ausente = automática, a não ser que o limite acima tenha sido mudado à mão */
+      vadAuto: z.boolean().optional(),
       noiseSuppression: z.boolean().default(true),
       echoCancellation: z.boolean().default(true),
       autoGainControl: z.boolean().default(true),

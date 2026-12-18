@@ -24,6 +24,14 @@ export const changelogKey = (e: Pick<ChangeEntry, 'date' | 'time' | 'title'>) =>
 
 export const CHANGELOG: ChangeEntry[] = [
   {
+    date: '2026-12-18',
+    time: '01:00',
+    kind: 'melhoria',
+    icon: 'microphone',
+    title: 'O microfone ignora quem cantarola baixinho',
+    body: 'A detecção de voz agora se ajusta sozinha ao volume em que você costuma falar: cantarolar, resmungo e barulho bem mais baixos que a sua voz não saem na chamada. Vem ligada em Configurações > Voz, em "Sensibilidade automática". Se você já tinha mudado o limite à mão, ele continua como estava. E se a supressão de ruído não conseguir ligar, o app agora avisa na tela.',
+  },
+  {
     date: '2026-12-17',
     time: '23:00',
     kind: 'correção',
