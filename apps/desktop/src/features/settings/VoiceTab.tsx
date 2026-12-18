@@ -4,6 +4,8 @@ import { useEffect, useRef, useState } from 'react';
 import { updateSettings } from '../../store/settings';
 import { deviceLabel } from '../voice/devices';
 import { Section } from './Section';
+import { AutoGate } from '../../voice/auto-gate';
+import { isAutoSensitivity, savedSpeechDb } from '../../voice/sensitivity';
 
 // ---------------------------------------------------------------------------
 // Voz e vídeo
@@ -101,7 +103,10 @@ function MicMeter({ audio }: { audio: UserSettings['audio'] }) {
     thresholdRef.current = audio.vadThreshold;
   }, [audio.vadThreshold]);
 
-  const { inputDeviceId, echoCancellation, noiseSuppression, autoGainControl } = audio;
+  const { inputDeviceId, echoCancellation, noiseSuppression } = audio;
+  const auto = audio.inputMode === 'vad' && isAutoSensitivity(audio);
+  // na automática o ganho do navegador fica desligado (ver engine.captureOpts)
+  const autoGainControl = auto ? false : audio.autoGainControl;
 
   useEffect(() => {
     if (!running) return;
@@ -125,6 +130,11 @@ function MicMeter({ audio }: { audio: UserSettings['audio'] }) {
         analyser.fftSize = 1024;
         source.connect(analyser); // analyser NÃO é ligado ao destination
         const buf = new Float32Array(analyser.fftSize);
+        const rate = ctx.sampleRate;
+        // o mesmo corte da chamada, alimentado com o que o microfone trouxe desde o quadro anterior
+        const gate = auto ? new AutoGate(rate, false, savedSpeechDb()) : null;
+        const sink = new Float32Array(analyser.fftSize);
+        let last = performance.now();
         const tick = () => {
           analyser.getFloatTimeDomainData(buf);
           let sum = 0;
@@ -132,10 +142,16 @@ function MicMeter({ audio }: { audio: UserSettings['audio'] }) {
           const rms = Math.sqrt(sum / buf.length);
           const db = rms > 0 ? Math.max(DB_MIN, 20 * Math.log10(rms)) : DB_MIN;
           const pct = ((db - DB_MIN) / -DB_MIN) * 100;
+          if (gate) {
+            const now = performance.now();
+            const n = Math.min(buf.length, Math.round(((now - last) / 1000) * rate));
+            last = now;
+            gate.process(buf.subarray(buf.length - n), sink.subarray(0, n));
+          }
           const bar = barRef.current;
           if (bar) {
             bar.style.width = `${pct}%`;
-            bar.dataset.active = db >= thresholdRef.current ? 'true' : 'false';
+            bar.dataset.active = (gate ? gate.state.open : db >= thresholdRef.current) ? 'true' : 'false';
           }
           if (valueRef.current) valueRef.current.textContent = `${Math.round(db)} dB`;
           raf = requestAnimationFrame(tick);
@@ -160,7 +176,7 @@ function MicMeter({ audio }: { audio: UserSettings['audio'] }) {
       if (barRef.current) barRef.current.style.width = '0%';
       if (valueRef.current) valueRef.current.textContent = '';
     };
-  }, [running, inputDeviceId, echoCancellation, noiseSuppression, autoGainControl]);
+  }, [running, inputDeviceId, echoCancellation, noiseSuppression, autoGainControl, auto]);
 
   const thresholdPct = ((audio.vadThreshold - DB_MIN) / -DB_MIN) * 100;
 
@@ -180,13 +196,15 @@ function MicMeter({ audio }: { audio: UserSettings['audio'] }) {
         </Button>
         <div className="mic-meter" aria-hidden="true">
           <div className="mic-meter-bar" ref={barRef} />
-          <div className="mic-meter-threshold" style={{ left: `${thresholdPct}%` }} />
+          {!auto && <div className="mic-meter-threshold" style={{ left: `${thresholdPct}%` }} />}
         </div>
         <span className="mic-meter-value small muted" ref={valueRef} aria-hidden="true" />
       </div>
       <p className="muted small">
         {running
-          ? 'A barra fica verde quando o volume passa do limite de ativação. O áudio não é reproduzido.'
+          ? auto
+            ? 'A barra fica verde quando o microfone abriria na chamada. O áudio não é reproduzido.'
+            : 'A barra fica verde quando o volume passa do limite de ativação. O áudio não é reproduzido.'
           : 'O teste usa o microfone selecionado apenas localmente.'}
       </p>
       {error && (
@@ -234,6 +252,7 @@ export function VoiceTab({ settings }: { settings: UserSettings }) {
   const { audio, video } = settings;
   const sinkSupported = typeof HTMLMediaElement !== 'undefined' && 'setSinkId' in HTMLMediaElement.prototype;
 
+  const auto = isAutoSensitivity(audio);
   return (
     <>
       <Section title="Dispositivos">
@@ -279,15 +298,25 @@ export function VoiceTab({ settings }: { settings: UserSettings }) {
         />
 
         {audio.inputMode === 'vad' ? (
-          <Slider
-            label="Limite de ativação"
-            min={-100}
-            max={0}
-            step={1}
-            format={(v) => `${v} dB`}
-            value={audio.vadThreshold}
-            onChange={(v) => setAudio({ vadThreshold: v })}
-          />
+          <>
+            <Switch
+              label="Sensibilidade automática"
+              description="O microfone abre quando você fala no seu volume normal; cantarolar e barulho bem mais baixos ficam de fora."
+              checked={auto}
+              onChange={(v) => setAudio({ vadAuto: v })}
+            />
+            {!auto && (
+              <Slider
+                label="Limite de ativação"
+                min={-100}
+                max={0}
+                step={1}
+                format={(v) => `${v} dB`}
+                value={audio.vadThreshold}
+                onChange={(v) => setAudio({ vadThreshold: v, vadAuto: false })}
+              />
+            )}
+          </>
         ) : (
           <Slider
             label="Atraso ao soltar a tecla"

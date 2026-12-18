@@ -27,6 +27,7 @@ import { nameFor } from '../lib/names';
 import { useGames } from './games';
 import { useSpace } from './space';
 import { attachRemoteControl, detachRemoteControl, remoteControl } from '../voice/remote-control';
+import { isAutoSensitivity } from '../voice/sensitivity';
 
 interface VoiceStore {
   machine: VoiceState;
@@ -99,6 +100,7 @@ function prefsFrom(s: UserSettings | null): AudioPrefs {
     noiseSuppression: a?.noiseSuppression ?? true,
     autoGainControl: a?.autoGainControl ?? true,
     inputMode: a?.inputMode ?? 'vad',
+    vadAuto: isAutoSensitivity(a),
     vadThresholdDb: a?.vadThreshold ?? -50,
     inputVolume: a?.inputVolume ?? 1,
     outputVolume: a?.outputVolume ?? 1,
@@ -216,6 +218,13 @@ export const useVoice = create<VoiceStore>()((set, get) => {
               kind === 'default'
                 ? 'O microfone escolhido não foi encontrado: entrei com o padrão do sistema. Troque em Configurações > Voz.'
                 : 'Nenhum microfone encontrado: você entrou só ouvindo. Conecte um microfone e entre de novo para falar.',
+            ),
+        onNoiseFilterFailed: () =>
+          useUi
+            .getState()
+            .toast(
+              'error',
+              'A supressão de ruído não ligou: seu microfone está indo sem filtro. Para tentar de novo, desligue e ligue a opção em Configurações > Voz.',
             ),
         onStreamEnded: () => {
           sdispatch({ type: 'SOURCE_ENDED' });

@@ -35,7 +35,7 @@ import {
   TrackEvent,
   type VideoCodec,
 } from 'livekit-client';
-import { RNNOISE, RnnoiseProcessor } from './noise';
+import { MicProcessor, micProcessorName } from './noise';
 import { PreviewReceiver, startPreviewSender } from './preview';
 import { SceneCompositor } from './compositor';
 import { canUseNativeFeed, feedBitrate, startNativeFeed, type NativeFeed } from './nativeFeed';
@@ -127,6 +127,8 @@ export interface EngineCallbacks {
    * nenhum microfone, só ouvindo (`none`)
    */
   onMicFallback?(kind: 'default' | 'none'): void;
+  /** a supressão de ruído não ligou (ou parou): o microfone segue sem ela e a pessoa precisa saber */
+  onNoiseFilterFailed?(): void;
 }
 
 export interface AudioPrefs {
@@ -136,6 +138,8 @@ export interface AudioPrefs {
   noiseSuppression: boolean;
   autoGainControl: boolean;
   inputMode: 'vad' | 'ptt';
+  /** sensibilidade automática (auto-gate.ts); desligada vale o limite fixo abaixo */
+  vadAuto: boolean;
   vadThresholdDb: number;
   inputVolume: number;
   outputVolume: number;
@@ -180,6 +184,10 @@ export class VoiceEngine {
   private deafened = false;
   private selfMuted = false;
   private gateOpen = true;
+  /** o RNNoise falhou nesta chamada; religar "Supressão de ruído" tenta de novo */
+  private denoiseFailed = false;
+  /** a sensibilidade automática não ligou: vale o limite fixo */
+  private autoGateFailed = false;
   private pttOpen = false;
   private prefs: AudioPrefs;
   private vadTimer: ReturnType<typeof setInterval> | null = null;
@@ -255,7 +263,7 @@ export class VoiceEngine {
     for (const p of room.remoteParticipants.values())
       for (const pub of p.trackPublications.values()) this.autoSubscribe(pub as RemoteTrackPublication, p);
     if (opts.canSpeak && (await this.enableMic(room))) {
-      await this.applyNoiseFilter();
+      await this.applyMicProcessor();
       await this.applyMic();
       this.startVad();
       this.micReady = true;
@@ -379,7 +387,8 @@ export class VoiceEngine {
     return {
       echoCancellation: this.prefs.echoCancellation,
       noiseSuppression: this.prefs.noiseSuppression,
-      autoGainControl: this.prefs.autoGainControl,
+      // na sensibilidade automática o ganho vem depois do gate (o do navegador aumentaria o cantarolar)
+      autoGainControl: this.autoGate ? false : this.prefs.autoGainControl,
       ...(this.prefs.inputDeviceId && !anyDevice ? { deviceId: this.prefs.inputDeviceId } : {}),
     };
   }
@@ -573,17 +582,57 @@ export class VoiceEngine {
     this.emit();
   }
 
-  /** RNNoise junto com a supressão do navegador quando "Supressão de ruído" está ligada. Falha → segue sem filtro. */
-  private async applyNoiseFilter() {
+  /** Sensibilidade automática em uso (null: limite fixo, "apertar para falar" ou navegador de celular). */
+  private get autoGate(): { agc: boolean } | null {
+    const on = !mobileWeb && !this.autoGateFailed && this.prefs.inputMode === 'vad' && this.prefs.vadAuto;
+    return on ? { agc: this.prefs.autoGainControl } : null;
+  }
+
+  /**
+   * RNNoise (junto com a supressão do navegador, se "Supressão de ruído" está ligada) e sensibilidade automática.
+   * Falha da automática → limite fixo; falha do RNNoise → segue sem filtro, com aviso na tela.
+   */
+  private async applyMicProcessor() {
     const t = this.micTrack;
-    if (!t) return;
-    const active = t.getProcessor()?.name === RNNOISE;
+    if (!t || mobileWeb) return;
+    const gate = this.autoGate;
+    const denoise = this.prefs.noiseSuppression && !this.denoiseFailed;
+    const want = micProcessorName(denoise, gate);
+    if ((t.getProcessor()?.name ?? null) === want) return;
     try {
-      if (this.prefs.noiseSuppression && !active && !mobileWeb) await t.setProcessor(new RnnoiseProcessor());
-      else if (!this.prefs.noiseSuppression && active) await t.stopProcessor();
+      if (!want) return await t.stopProcessor();
+      await t.setProcessor(
+        new MicProcessor({
+          denoise,
+          gate,
+          onSpeaking: (speaking) => {
+            if (!this.autoGate || speaking === this.localLoud) return;
+            this.localLoud = speaking;
+            this.emit();
+          },
+          onDenoiseFailed: (e) => this.denoiseBroke(e),
+        }),
+      );
     } catch (e) {
-      console.warn('supressão de ruído (RNNoise) indisponível', e);
+      if (!gate) return this.denoiseBroke(e);
+      console.warn('sensibilidade automática do microfone indisponível', e);
+      this.note('auto-gate-failed');
+      this.autoGateFailed = true;
+      // volta o ganho automático do navegador e tenta só o filtro
+      await t.restartTrack(this.captureOpts()).catch(() => undefined);
+      await this.applyMicProcessor();
+      this.startVad();
     }
+  }
+
+  private denoiseBroke(error: unknown) {
+    if (this.denoiseFailed) return;
+    console.warn('supressão de ruído (RNNoise) indisponível', error);
+    this.note('noise-filter-failed');
+    this.denoiseFailed = true;
+    this.cb.onNoiseFilterFailed?.();
+    // um worklet que morreu deixa o microfone mudo: remonta sem ele
+    void this.applyMicProcessor().then(() => this.resyncMic());
   }
 
   /**
@@ -615,6 +664,8 @@ export class VoiceEngine {
     this.stopVad();
     const t = this.micTrack;
     if (!t || mobileWeb) return;
+    // na sensibilidade automática quem mede e corta é o processador do microfone
+    if (this.autoGate && t.getProcessor()?.name.includes('gate')) return;
     const ctx = new AudioContext();
     this.vadCtx = ctx;
     // analisa uma cópia: o gate desabilita a trilha publicada, não a análise
@@ -737,20 +788,24 @@ export class VoiceEngine {
 
   async applyPrefs(prefs: AudioPrefs) {
     const prev = this.prefs;
+    const autoBefore = JSON.stringify(this.autoGate);
+    const captureBefore = JSON.stringify(this.captureOpts(true));
     this.prefs = prefs;
+    // mexer na opção é pedir para tentar de novo
+    if (prefs.noiseSuppression !== prev.noiseSuppression) this.denoiseFailed = false;
+    if (prefs.vadAuto !== prev.vadAuto) this.autoGateFailed = false;
     if (!this.room) return;
     if (prefs.inputDeviceId !== prev.inputDeviceId && prefs.inputDeviceId)
       await this.room.switchActiveDevice('audioinput', prefs.inputDeviceId).catch(() => undefined);
     if (prefs.outputDeviceId !== prev.outputDeviceId && prefs.outputDeviceId)
       await this.room.switchActiveDevice('audiooutput', prefs.outputDeviceId).catch(() => undefined);
-    const procChanged =
-      prefs.echoCancellation !== prev.echoCancellation ||
-      prefs.noiseSuppression !== prev.noiseSuppression ||
-      prefs.autoGainControl !== prev.autoGainControl;
-    if (procChanged) await this.micTrack?.restartTrack(this.captureOpts()).catch(() => undefined);
-    if (prefs.noiseSuppression !== prev.noiseSuppression) await this.applyNoiseFilter();
-    // trocar microfone também troca a trilha medida pelo VAD
-    if (prefs.inputMode !== prev.inputMode || procChanged || prefs.inputDeviceId !== prev.inputDeviceId) {
+    const captureChanged = JSON.stringify(this.captureOpts(true)) !== captureBefore;
+    const gateChanged = JSON.stringify(this.autoGate) !== autoBefore;
+    if (captureChanged) await this.micTrack?.restartTrack(this.captureOpts()).catch(() => undefined);
+    if (gateChanged || prefs.noiseSuppression !== prev.noiseSuppression) await this.applyMicProcessor();
+    // trocar microfone ou a montagem também troca a trilha medida pelo VAD
+    const micChanged = captureChanged || gateChanged || prefs.inputDeviceId !== prev.inputDeviceId;
+    if (prefs.inputMode !== prev.inputMode || micChanged || prefs.noiseSuppression !== prev.noiseSuppression) {
       this.pttOpen = false;
       this.startVad();
     }
