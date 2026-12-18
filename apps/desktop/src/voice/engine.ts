@@ -10,11 +10,9 @@
  *   as trilhas de tela dele são as de quem é o dono (`streamHolder`).
  */
 import {
-  backoffDelay,
   effectiveProfile,
   fallbackFor,
   isHardwareEncoder,
-  MAX_RECONNECT_ATTEMPTS,
   SpeakingDebouncer,
   streamBitrate,
   type StreamBitrateLevel,
@@ -244,6 +242,8 @@ export class VoiceEngine {
     this.bind(room);
     this.previews.attach(room);
     await room.connect(url, token, { autoSubscribe: false });
+    // saiu ou trocou de chamada enquanto conectava (reconexão demorada): não liga microfone nesta sala
+    if (this.room !== room) return void room.disconnect(true);
     // Dispositivo de saída escolhido: o LiveKit o aplica no construtor da sala, antes de existir o AudioContext do
     // webAudioMix; ao conectar ele cria um contexto novo SEM aplicá-lo, e as vozes saíam no padrão do Windows a
     // cada vez que o app abria (relato real). Reaplica agora, com o contexto já criado.
@@ -1625,11 +1625,6 @@ function transportOf(rep: RTCStatsReport | undefined, pair: Record<string, unkno
 
 /** Folga do buffer de recepção das lives (ms): cobre o RTT do reenvio de pacotes perdidos. */
 export const LIVE_JITTER_BUFFER_MS = 200;
-
-export const RECONNECT = {
-  maxAttempts: MAX_RECONNECT_ATTEMPTS,
-  delay: (attempt: number) => backoffDelay(attempt, 750, 10_000),
-};
 
 /** o microfone pedido não existe (sumiu ou nunca houve um): NotFoundError/OverconstrainedError do getUserMedia */
 function isMissingDevice(e: unknown): boolean {

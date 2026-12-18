@@ -24,6 +24,14 @@ export const changelogKey = (e: Pick<ChangeEntry, 'date' | 'time' | 'title'>) =>
 
 export const CHANGELOG: ChangeEntry[] = [
   {
+    date: '2026-12-17',
+    time: '23:00',
+    kind: 'correção',
+    icon: 'speaker',
+    title: 'A chamada volta sozinha depois de uma queda',
+    body: 'Antes, se a conexão com o servidor de voz sumisse por mais de meio minuto, você era desconectado e precisava entrar de novo, e a chamada privada nem tentava voltar. Agora o app insiste por cerca de 4 minutos, no canal de voz e na chamada privada, e mostra o aviso de que está reconectando. Você volta para o mesmo lugar com o microfone e o áudio como estavam. A câmera e a transmissão de tela precisam ser ligadas de novo.',
+  },
+  {
     date: '2026-12-04',
     time: '21:00',
     kind: 'correção',

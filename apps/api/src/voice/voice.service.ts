@@ -1,6 +1,7 @@
-import { createHmac } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import {
   BadRequestException,
+  ConflictException,
   Inject,
   Injectable,
   Logger,
@@ -16,6 +17,7 @@ import {
   rooms,
   type ActivityState,
   type MusicState,
+  type VoiceJoinRequest,
   type VoiceJoinResponse,
   type VoiceLiveResponse,
   type VoiceMemberState,
@@ -85,6 +87,14 @@ export function permissionFor(sources: TrackSource[]) {
     canSubscribe: true,
   };
 }
+
+const callKey = (userId: string) => `voice:call:${userId}`;
+const CALL_ENDED = 'ended';
+const CALL_TTL_SECONDS = 24 * 3600;
+const isRoomNotFound = (e: unknown) => {
+  const x = e as { code?: string; status?: number } | null;
+  return x?.code === 'not_found' || x?.status === 404;
+};
 
 @Injectable()
 export class VoiceService implements OnModuleInit, OnModuleDestroy {
@@ -296,7 +306,22 @@ export class VoiceService implements OnModuleInit, OnModuleDestroy {
     return srv?.afkChannelId === channelId;
   }
 
-  async join(userId: string, channelId: string): Promise<VoiceJoinResponse> {
+  /** Volta automática depois de uma queda: só se ninguém encerrou nem assumiu a chamada desde então. */
+  private async assertCanResume(userId: string, req: VoiceJoinRequest) {
+    if (!req.resume) return;
+    const owner = await this.r.get(callKey(userId));
+    if (!owner || owner === req.callId) return;
+    throw new ConflictException(
+      owner === CALL_ENDED ? 'Você saiu desta chamada.' : 'Você entrou em uma chamada em outro aparelho.',
+    );
+  }
+
+  private async claimCall(userId: string, callId: string) {
+    await this.r.set(callKey(userId), callId, 'EX', CALL_TTL_SECONDS);
+  }
+
+  async join(userId: string, channelId: string, req: VoiceJoinRequest = {}): Promise<VoiceJoinResponse> {
+    await this.assertCanResume(userId, req);
     const access = await this.perms.requireChannel(channelId, userId, Permission.CONNECT);
     if (access.kind !== 'voice') throw new BadRequestException('não é um canal de voz');
     // em castigo (ADR-0034) não entra em voz
@@ -308,7 +333,7 @@ export class VoiceService implements OnModuleInit, OnModuleDestroy {
       where: { id: channelId },
       select: { roomHub: true, userLimit: true, ownerId: true },
     });
-    if (hub?.roomHub) return this.join(userId, (await this.servers.createTemporaryRoom(channelId, userId)).id);
+    if (hub?.roomHub) return this.join(userId, (await this.servers.createTemporaryRoom(channelId, userId)).id, req);
     const current = await this.stateOf(userId);
     const occupants = await this.r.scard(`voice:channel:${channelId}`);
     if (occupants >= MAX_PER_CHANNEL && current?.channelId !== channelId)
@@ -367,6 +392,7 @@ export class VoiceService implements OnModuleInit, OnModuleDestroy {
       sid: null,
       connectAt: new Date().toISOString(),
     };
+    await this.claimCall(userId, req.callId ?? randomUUID());
     await this.save(state);
     if (current?.channelId !== channelId)
       this.realtime.emit(this.roomOf(state), 'voice:member:joined', this.publicState(state));
@@ -387,7 +413,12 @@ export class VoiceService implements OnModuleInit, OnModuleDestroy {
    * SFU é derivada do id da conversa; os eventos vão para a sala da conversa no realtime. Quem abre a chamada
    * (ninguém dentro) "toca" para os outros membros (notificação `call`).
    */
-  async joinConversation(userId: string, conversationId: string): Promise<VoiceJoinResponse> {
+  async joinConversation(
+    userId: string,
+    conversationId: string,
+    req: VoiceJoinRequest = {},
+  ): Promise<VoiceJoinResponse> {
+    await this.assertCanResume(userId, req);
     const conv = await this.prisma.conversation.findUnique({
       where: { id: conversationId },
       include: { members: { select: { userId: true } } },
@@ -454,11 +485,13 @@ export class VoiceService implements OnModuleInit, OnModuleDestroy {
       sid: null,
       connectAt: new Date().toISOString(),
     };
+    await this.claimCall(userId, req.callId ?? randomUUID());
     await this.save(state);
     if (!same) {
       this.realtime.emit(this.roomOf(state), 'voice:member:joined', this.publicState(state));
       // chamada começando: toca para os outros (notificação; o app mostra "Atender")
-      if (occupants === 0)
+      // voltando de uma queda não "toca" de novo para os outros
+      if (occupants === 0 && !req.resume)
         for (const uid of others)
           this.realtime.toUser(uid, 'notification:created', {
             kind: 'call',
@@ -548,6 +581,7 @@ export class VoiceService implements OnModuleInit, OnModuleDestroy {
   }
 
   async leave(userId: string) {
+    await this.claimCall(userId, CALL_ENDED);
     const s = await this.stateOf(userId);
     if (s) await this.endSession(s, 'left');
   }
@@ -586,6 +620,8 @@ export class VoiceService implements OnModuleInit, OnModuleDestroy {
       `voz: fim da sessão de ${s.userId} em ${s.channelId} (${reason}${notifyUser ? `, aviso ${notifyUser}` : ''})`,
     );
     await this.clear(s);
+    // removida por alguém: a volta automática fica recusada mesmo se o aviso se perder na queda
+    if (reason === 'kicked') await this.claimCall(s.userId, CALL_ENDED);
     // o aviso vai antes de tirar da SFU: o app mostra o motivo certo em vez de "removido da chamada"
     if (notifyUser)
       this.realtime.toUser(s.userId, 'voice:force-disconnect', { channelId: s.channelId, reason: notifyUser });
@@ -785,7 +821,14 @@ export class VoiceService implements OnModuleInit, OnModuleDestroy {
       for (const uid of uids) states.set(uid, await this.stateOf(uid));
       const any = [...states.values()].find((x) => x?.channelId === channelId);
       const roomName = any?.roomName ?? this.roomNameFor(channelId);
-      const present = new Set((await this.rooms.listParticipants(roomName).catch(() => [])).map((p) => p.identity));
+      // SFU sem resposta não é "todo mundo saiu": encerrar aqui derrubaria a chamada de quem só perdeu o servidor
+      const listed = await this.rooms.listParticipants(roomName).catch((err: unknown) => {
+        if (isRoomNotFound(err)) return [];
+        this.log.warn(`reconcile: SFU sem resposta para ${roomName}: ${String(err)}`);
+        return null;
+      });
+      if (!listed) continue;
+      const present = new Set(listed.map((p) => p.identity));
       for (const uid of uids) {
         // a conexão de voz é a que conta: a live nativa (`<userId>:live`) não confirma nem mantém a sessão
         const s = states.get(uid) ?? null;

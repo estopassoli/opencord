@@ -3,6 +3,7 @@ import {
   initialStreamState,
   initialVoiceState,
   PushToTalk,
+  runReconnect,
   streamReducer,
   voiceReducer,
   type StreamEvent,
@@ -13,9 +14,10 @@ import {
 } from '@opencord/media';
 import { create } from 'zustand';
 import { bridge } from '../lib/bridge';
-import { RECONNECT, VoiceEngine, type AudioPrefs, type MediaStats, type ParticipantView } from '../voice/engine';
+import { VoiceEngine, type AudioPrefs, type MediaStats, type ParticipantView } from '../voice/engine';
 import { useData } from './data';
 import { api, describeError } from './session';
+import { ApiError } from '../lib/api';
 import { useUi } from './ui';
 import { playSound } from '../lib/sounds';
 import { useActivity } from './activity';
@@ -72,6 +74,13 @@ interface VoiceStore {
 }
 
 let engine: VoiceEngine | null = null;
+/** identifica esta chamada neste aparelho: a API recusa a volta automática se outro aparelho entrou depois */
+let callId = '';
+/** quando a conexão voltou por último (um "removido" logo em seguida ainda é efeito da queda) */
+let recoveredAt = 0;
+const RECOVERY_GRACE_MS = 60_000;
+/** geração que já tem um laço de reconexão rodando (a tentativa que falha também emite "desconectado") */
+let reconnectingGen: number | null = null;
 // trocar de cena (ou editar a ativa) durante a live atualiza a composição sem reiniciar a transmissão
 useScenes.setState({ onLiveChange: (scene) => void engine?.setScene(scene) });
 let ptt: PushToTalk | null = null;
@@ -193,6 +202,7 @@ export const useVoice = create<VoiceStore>()((set, get) => {
           dispatch({ type: 'CONNECTION_LOST' });
         },
         onReconnected: () => {
+          recoveredAt = Date.now();
           playSound('reconnect');
           dispatch({ type: 'RECONNECTED' });
         },
@@ -247,34 +257,79 @@ export const useVoice = create<VoiceStore>()((set, get) => {
     if (!reconnecting) playSound('join');
   }
 
-  /** SFU caiu sem ser intencional: reentrar com token novo e backoff; remoção/duplicação não reconecta. */
+  /**
+   * SFU caiu sem ser intencional: reentrar com token novo por alguns minutos, no canal ou na chamada privada.
+   * Saída própria, remoção e outro aparelho não voltam.
+   */
   async function handleDisconnect(reason: 'removed' | 'replaced' | 'failed' | 'ended', detail?: string) {
-    const { machine, serverId } = get();
-    if (reason === 'removed') return get().forcedOut('Você foi removido da chamada.');
+    const { machine, serverId, conversationId } = get();
     if (reason === 'replaced') return get().forcedOut('Você entrou nesta chamada em outro dispositivo.');
-    if (!machine.channelId || !serverId) return;
+    // "removido" no meio de uma queda pode ser a limpeza do servidor: quem decide é a API na volta (moderador = 409)
+    const recovering = machine.status === 'reconnecting' || Date.now() - recoveredAt < RECOVERY_GRACE_MS;
+    if (reason === 'removed' && !recovering) return get().forcedOut('Você foi removido da chamada.');
+    const { channelId, generation } = machine;
+    if (!channelId || (!serverId && !conversationId)) return;
+    // ainda entrando: a falha é tratada por quem está entrando
+    if (machine.status !== 'connected' && machine.status !== 'reconnecting') return;
+    if (reconnectingGen === generation) return;
+    reconnectingGen = generation;
+
+    const path = conversationId ? `/voice/conversations/${conversationId}/join` : `/voice/channels/${channelId}/join`;
+    const wanted = () => get().machine.generation === generation;
+    /** a pessoa saiu enquanto a tentativa estava no ar: desfaz a entrada que o servidor acabou de registrar */
+    const undoIfLeft = async () => {
+      if (get().machine.status !== 'disconnected') return;
+      await disconnectEngine().catch(() => undefined);
+      await withApiSafe((a) => a.request('POST', '/voice/leave'));
+    };
+    const hadVideo = get().camera || get().stream.status !== 'idle';
     sdispatch({ type: 'RESET' });
+    set({ camera: false, streamSource: null });
     playSound('disconnect');
-    // o motivo técnico vai no aviso final: sem ele não dá para saber por que alguém cai da chamada
-    let last = detail ?? '';
-    for (let attempt = 0; attempt < RECONNECT.maxAttempts; attempt++) {
-      dispatch({ type: 'CONNECTION_LOST' });
-      await new Promise((r) => setTimeout(r, RECONNECT.delay(attempt)));
-      const cur = get().machine;
-      if (cur.status !== 'reconnecting' || cur.channelId !== machine.channelId) return;
-      try {
-        await disconnectEngine();
-        const j = await api().request<VoiceJoinResponse>('POST', `/voice/channels/${machine.channelId}/join`);
-        await connectWith(j, cur.generation);
+
+    try {
+      const result = await runReconnect({
+        wanted,
+        // 403 sem permissão, 404 canal/conversa apagados, 409 saiu, foi removida ou entrou em outro aparelho
+        isFinal: (e) => e instanceof ApiError && [403, 404, 409].includes(e.status),
+        onWait: () => dispatch({ type: 'CONNECTION_LOST' }),
+        attempt: async () => {
+          await disconnectEngine();
+          if (!wanted()) return;
+          const j = await api().request<VoiceJoinResponse>(
+            'POST',
+            path,
+            { callId, resume: true },
+            { signal: AbortSignal.timeout(10_000) },
+          );
+          if (!wanted()) return undoIfLeft();
+          set({ perms: { canSpeak: j.canSpeak, canVideo: j.canVideo, canStream: j.canStream } });
+          await connectWith(j, generation);
+          if (!wanted()) return undoIfLeft();
+          if (engine?.room?.state === 'disconnected') throw new Error('a conexão caiu de novo');
+          // quem mudou o mudo/fone durante a tentativa vale; o servidor recebe o estado de novo
+          await engine?.setDeafen(get().selfDeaf);
+          await engine?.setSelfMute(get().selfMute);
+          pushState();
+        },
+      });
+
+      if (result.outcome === 'connected') {
         dispatch({ type: 'RECONNECTED' });
+        recoveredAt = Date.now();
         playSound('reconnect');
-        return;
-      } catch (e) {
-        last = e instanceof Error ? e.message : String(e);
+        if (hadVideo) useUi.getState().toast('info', 'Você voltou à chamada. Câmera e transmissão ficaram desligadas.');
+      } else if (result.outcome === 'refused') {
+        get().forcedOut(describeError(result.error));
+      } else if (result.outcome === 'gave-up') {
+        // o motivo técnico vai no aviso final: sem ele não dá para saber por que alguém cai da chamada
+        const last = result.error instanceof Error ? result.error.message : (detail ?? '');
+        dispatch({ type: 'FAILED', error: `Não foi possível reconectar à chamada.${last ? ` (${last})` : ''}` });
+        await disconnectEngine();
       }
+    } finally {
+      if (reconnectingGen === generation) reconnectingGen = null;
     }
-    dispatch({ type: 'FAILED', error: `Não foi possível reconectar à chamada.${last ? ` (${last})` : ''}` });
-    await disconnectEngine();
   }
 
   /** saiu do canal de ausentes: o microfone volta ao que era antes (ensurdecido continua mudo); true se mudou */
@@ -317,9 +372,11 @@ export const useVoice = create<VoiceStore>()((set, get) => {
       }
       dispatch({ type: 'JOIN', channelId });
       const gen = get().machine.generation;
+      callId = crypto.randomUUID();
+      recoveredAt = 0;
       set({ serverId, conversationId: null, camera: false, stream: initialStreamState });
       try {
-        const j = await api().request<VoiceJoinResponse>('POST', `/voice/channels/${channelId}/join`);
+        const j = await api().request<VoiceJoinResponse>('POST', `/voice/channels/${channelId}/join`, { callId });
         if (get().machine.generation !== gen) return; // usuário trocou/saiu nesse meio-tempo
         set({ perms: { canSpeak: j.canSpeak, canVideo: j.canVideo, canStream: j.canStream } });
         dispatch({ type: 'AUTHORIZED', generation: gen, channelId: j.channelId });
@@ -358,10 +415,14 @@ export const useVoice = create<VoiceStore>()((set, get) => {
       }
       dispatch({ type: 'JOIN', channelId: conversationId });
       const gen = get().machine.generation;
+      callId = crypto.randomUUID();
+      recoveredAt = 0;
       set({ serverId: null, conversationId, camera: false, stream: initialStreamState });
       const restored = restoreMicAfterAfk();
       try {
-        const j = await api().request<VoiceJoinResponse>('POST', `/voice/conversations/${conversationId}/join`);
+        const j = await api().request<VoiceJoinResponse>('POST', `/voice/conversations/${conversationId}/join`, {
+          callId,
+        });
         if (get().machine.generation !== gen) return;
         set({ perms: { canSpeak: j.canSpeak, canVideo: j.canVideo, canStream: j.canStream } });
         dispatch({ type: 'AUTHORIZED', generation: gen, channelId: j.channelId });

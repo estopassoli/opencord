@@ -15,7 +15,7 @@ import {
   Res,
   BadRequestException,
 } from '@nestjs/common';
-import { UpdateVoiceStateRequest } from '@opencord/contracts';
+import { UpdateVoiceStateRequest, VoiceJoinRequest } from '@opencord/contracts';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { CurrentUser, Public, type AuthUser } from '../common/auth.js';
@@ -49,14 +49,22 @@ export class VoiceController {
   }
 
   @Post('voice/channels/:id/join')
-  join(@CurrentUser() u: AuthUser, @Param('id', id) channelId: string) {
-    return this.voice.join(u.userId, channelId);
+  join(
+    @CurrentUser() u: AuthUser,
+    @Param('id', id) channelId: string,
+    @Body(zodPipe(VoiceJoinRequest)) dto: VoiceJoinRequest,
+  ) {
+    return this.voice.join(u.userId, channelId, dto);
   }
 
   /** chamada privada (ADR-0038) */
   @Post('voice/conversations/:id/join')
-  joinConversation(@CurrentUser() u: AuthUser, @Param('id', id) conversationId: string) {
-    return this.voice.joinConversation(u.userId, conversationId);
+  joinConversation(
+    @CurrentUser() u: AuthUser,
+    @Param('id', id) conversationId: string,
+    @Body(zodPipe(VoiceJoinRequest)) dto: VoiceJoinRequest,
+  ) {
+    return this.voice.joinConversation(u.userId, conversationId, dto);
   }
 
   @Get('conversations/:id/voice-states')
