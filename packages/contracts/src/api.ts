@@ -1838,6 +1838,16 @@ export const PlayingGame = z.object({
 export type PlayingGame = z.infer<typeof PlayingGame>;
 
 // ---------- Voz / mídia ----------
+/**
+ * Corpo (opcional) de `/voice/.../join`. `callId` identifica a chamada no aparelho; `resume` é a volta automática
+ * depois de uma queda, recusada (409) se a pessoa saiu, foi removida ou entrou em outro aparelho.
+ */
+export const VoiceJoinRequest = z.preprocess(
+  (v) => v ?? {},
+  z.object({ callId: z.string().uuid().optional(), resume: z.boolean().optional() }),
+);
+export type VoiceJoinRequest = z.infer<typeof VoiceJoinRequest>;
+
 export const VoiceJoinResponse = z.object({
   url: z.string(),
   token: z.string(),

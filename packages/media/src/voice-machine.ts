@@ -34,8 +34,6 @@ export const initialVoiceState: VoiceState = {
   generation: 0,
 };
 
-export const MAX_RECONNECT_ATTEMPTS = 6;
-
 export function voiceReducer(s: VoiceState, e: VoiceEvent): VoiceState {
   switch (e.type) {
     case 'JOIN':
@@ -48,7 +46,7 @@ export function voiceReducer(s: VoiceState, e: VoiceEvent): VoiceState {
       return { ...s, status: 'connected', attempts: 0, error: null };
     case 'CONNECTION_LOST':
       if (s.status !== 'connected' && s.status !== 'reconnecting') return s;
-      if (s.attempts + 1 > MAX_RECONNECT_ATTEMPTS) return { ...s, status: 'failed', error: 'conexão perdida' };
+      // quem desiste é o laço de reconexão (por tempo, reconnect.ts), não um número de tentativas
       return { ...s, status: 'reconnecting', attempts: s.attempts + 1 };
     case 'RECONNECTED':
       if (s.status !== 'reconnecting') return s;

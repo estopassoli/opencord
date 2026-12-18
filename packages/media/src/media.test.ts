@@ -7,7 +7,6 @@ import {
   initialStreamState,
   initialVoiceState,
   isHardwareEncoder,
-  MAX_RECONNECT_ATTEMPTS,
   PushToTalk,
   SpeakingDebouncer,
   STREAM_PROFILES,
@@ -44,20 +43,14 @@ describe('voiceReducer', () => {
     expect(staleFail.status).toBe('authorizing');
   });
 
-  it('reconexão com limite de tentativas → failed', () => {
-    let s = run([{ type: 'JOIN', channelId: 'c' }]);
-    s = run(
-      [
-        { type: 'AUTHORIZED', generation: s.generation },
-        { type: 'CONNECTED', generation: s.generation },
-      ],
-      s,
-    );
-    for (let i = 0; i < MAX_RECONNECT_ATTEMPTS; i++) s = voiceReducer(s, { type: 'CONNECTION_LOST' });
+  it('não desiste por número de tentativas: quem encerra é a reconexão, por tempo', () => {
+    let s = voiceReducer(initialVoiceState, { type: 'JOIN', channelId: 'c1' });
+    s = voiceReducer(s, { type: 'AUTHORIZED', generation: s.generation });
+    s = voiceReducer(s, { type: 'CONNECTED', generation: s.generation });
+    for (let i = 0; i < 40; i++) s = voiceReducer(s, { type: 'CONNECTION_LOST' });
     expect(s.status).toBe('reconnecting');
-    expect(s.attempts).toBe(MAX_RECONNECT_ATTEMPTS);
-    expect(voiceReducer(s, { type: 'RECONNECTED' })).toMatchObject({ status: 'connected', attempts: 0 });
-    expect(voiceReducer(s, { type: 'CONNECTION_LOST' }).status).toBe('failed');
+    expect(s.attempts).toBe(40);
+    expect(voiceReducer(s, { type: 'FAILED', error: 'x' }).status).toBe('failed');
   });
 
   it('eventos fora de ordem não mudam o estado', () => {

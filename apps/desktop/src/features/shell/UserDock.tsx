@@ -112,7 +112,6 @@ export function UserDock() {
             <span className="voice-dock-texts">
               <strong className="voice-dock-title" data-status={v.machine.status} role="status" aria-live="polite">
                 {VOICE_LABEL[v.machine.status]}
-                {v.machine.status === 'reconnecting' && ` (${v.machine.attempts})`}
               </strong>
               {channel && server && (
                 <button
