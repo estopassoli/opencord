@@ -25,6 +25,14 @@ export const changelogKey = (e: Pick<ChangeEntry, 'date' | 'time' | 'title'>) =>
 export const CHANGELOG: ChangeEntry[] = [
   {
     date: '2026-12-19',
+    time: '19:00',
+    kind: 'correção',
+    icon: 'screen',
+    title: 'O mouse volta a aparecer na transmissão',
+    body: 'Com um jogo aberto, a transmissão de tela saía sem o cursor, mesmo na área de trabalho ou em outra janela. Agora ele aparece, e some só quando o Windows também o esconde.',
+  },
+  {
+    date: '2026-12-19',
     time: '16:00',
     kind: 'correção',
     icon: 'screen',
