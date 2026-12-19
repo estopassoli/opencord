@@ -60,6 +60,18 @@ impl Converter {
         })
     }
 
+    pub fn size(&self) -> (u32, u32, u32) {
+        (self.out_w, self.out_h, self.fps)
+    }
+
+    /// troca o tamanho de saída (mudança de degrau da transmissão)
+    pub fn resize(&mut self, level: crate::adapt::Level) -> Result<()> {
+        if self.size() != (level.width, level.height, level.fps) {
+            *self = Self::new(&self.device, &self.context, level.width, level.height, level.fps)?;
+        }
+        Ok(())
+    }
+
     /// recria o processador quando o tamanho da fonte muda (janela redimensionada)
     fn ensure_source(&mut self, w: u32, h: u32) -> Result<()> {
         if matches!(&self.src, Some((sw, sh, ..)) if *sw == w && *sh == h) {

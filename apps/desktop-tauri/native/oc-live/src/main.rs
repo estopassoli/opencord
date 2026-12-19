@@ -6,6 +6,7 @@
 
 #![cfg(windows)]
 
+mod adapt;
 mod clip;
 mod dxgi;
 mod encoder;

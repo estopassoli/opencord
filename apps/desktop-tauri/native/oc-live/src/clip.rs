@@ -223,7 +223,11 @@ pub fn run_from_stdin() -> i32 {
     }
     let mut out = std::io::stdout().lock();
     let ctl2 = ctl.clone();
-    let res = enc.run(rx, ctl.clone(), |e| {
+    let res = enc.run(&rx, None, &ctl.clone(), Instant::now(), |e| {
+        // a captura quebrou: para, em vez de gravar o último quadro para sempre
+        if ctl2.broken.load(Ordering::Acquire) {
+            ctl2.stop.store(true, Ordering::Release);
+        }
         let mut head = [0u8; 13];
         head[..4].copy_from_slice(&(e.data.len() as u32).to_le_bytes());
         head[4] = e.key as u8;
@@ -236,7 +240,7 @@ pub fn run_from_stdin() -> i32 {
     ctl.stop.store(true, Ordering::Release);
     drop(capture);
     match res {
-        Ok(()) => 0,
+        Ok(_) => 0,
         Err(e) => {
             eprintln!("error encoder: {e}");
             6
