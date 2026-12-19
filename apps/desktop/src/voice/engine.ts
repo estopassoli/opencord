@@ -156,6 +156,8 @@ function onScreen(el: HTMLMediaElement) {
   const r = el.getBoundingClientRect();
   const view = doc.defaultView;
   if (!view || doc.visibilityState !== 'visible' || r.width === 0 || r.height === 0) return false;
+  // Tauri: minimizada ou na bandeja, o WebView2 continua "visible"; só o processo principal sabe
+  if (doc === document && bridge?.windowShown?.get() === false) return false;
   return r.bottom > 0 && r.right > 0 && r.top < view.innerHeight && r.left < view.innerWidth;
 }
 
