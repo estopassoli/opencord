@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::{Interface, GUID, PWSTR};
@@ -19,6 +19,8 @@ use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHR
 use windows::Win32::Foundation::{VARIANT_FALSE, VARIANT_TRUE};
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4};
 
+use crate::adapt::Level;
+
 /// COM do D3D11 é livre de thread (o device tem a proteção de multithread ligada): dá para mandar entre threads
 pub struct Tex(pub ID3D11Texture2D);
 unsafe impl Send for Tex {}
@@ -29,12 +31,23 @@ pub struct Input {
     pub tex: Tex,
     /// tempo do quadro em unidades de 100 ns
     pub ts: i64,
+    /// largura, altura e fps para os quais a textura foi convertida
+    pub size: (u32, u32, u32),
+}
+
+/// por que o laço do encoder terminou
+pub enum Exit {
+    Stopped,
+    /// chegou um quadro de outro tamanho: recriar o encoder e começar por ele
+    Resize(Input),
 }
 
 pub struct Encoded {
     pub data: Vec<u8>,
     pub key: bool,
     pub ts_us: i64,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// pedidos de fora para o encoder (a rede pede quadro-chave e muda o bitrate)
@@ -44,6 +57,12 @@ pub struct Control {
     pub force_key: AtomicBool,
     /// novo bitrate em bps (0 = nenhum pedido)
     pub bitrate: AtomicU64,
+    /// a captura ou o encoder quebraram: a live refaz os dois
+    pub broken: AtomicBool,
+    /// última volta do laço do encoder, em ms desde o começo da live (0 = ainda não começou)
+    pub beat: AtomicU64,
+    /// degrau pedido à captura (vazio = o tamanho com que ela começou)
+    pub level: Mutex<Option<Level>>,
 }
 
 #[derive(Clone, Copy)]
@@ -365,7 +384,7 @@ impl Encoder {
                 }
             }
             let ts = sample.GetSampleTime().unwrap_or(0);
-            Ok(Some(Encoded { data, key, ts_us: ts / 10 }))
+            Ok(Some(Encoded { data, key, ts_us: ts / 10, width: self.cfg.width, height: self.cfg.height }))
         }
     }
 
@@ -383,27 +402,35 @@ impl Encoder {
         }
     }
 
-    /// laço do encoder: até `stop`; cada saída vai para `on_out`
+    /// laço do encoder: até `stop` ou um quadro de outro tamanho; cada saída vai para `on_out`. `first` é o quadro que
+    /// pediu a troca de tamanho; `clock` é o relógio do `beat` (quem vigia percebe um encoder que parou de responder)
     pub fn run(
         mut self,
-        rx: Receiver<Input>,
-        ctl: Arc<Control>,
+        rx: &Receiver<Input>,
+        mut first: Option<Input>,
+        ctl: &Arc<Control>,
+        clock: Instant,
         mut on_out: impl FnMut(Encoded),
-    ) -> windows::core::Result<()> {
+    ) -> windows::core::Result<Exit> {
+        let size = (self.cfg.width, self.cfg.height, self.cfg.fps);
+        let beat = || ctl.beat.store((clock.elapsed().as_millis() as u64).max(1), Ordering::Release);
         // o último quadro, quando foi entregue e o tempo dele: o repetido continua o mesmo relógio da captura
         let mut last: Option<(Tex, Instant, i64)> = None;
         while !ctl.stop.load(Ordering::Acquire) {
+            beat();
             let ev = unsafe { self.events.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))? };
             let kind = unsafe { ev.GetType()? } as i32;
             if kind == METransformNeedInput.0 {
                 // espera o próximo quadro; sem quadro novo, repete o último (janela parada)
                 loop {
                     if ctl.stop.load(Ordering::Acquire) {
-                        return Ok(());
+                        return Ok(Exit::Stopped);
                     }
-                    match rx.recv_timeout(Duration::from_millis(50)) {
+                    beat();
+                    match first.take().map_or_else(|| rx.recv_timeout(Duration::from_millis(50)), Ok) {
+                        Ok(inp) if inp.size != size => return Ok(Exit::Resize(inp)),
                         Ok(inp) => {
-                            self.apply_control(&ctl);
+                            self.apply_control(ctl);
                             self.feed(&inp.tex.0, inp.ts)?;
                             last = Some((inp.tex, Instant::now(), inp.ts));
                             break;
@@ -413,7 +440,7 @@ impl Encoder {
                                 || (last.is_some() && ctl.force_key.load(Ordering::Acquire));
                             if repeat {
                                 let (tex, at, ts0) = last.take().unwrap();
-                                self.apply_control(&ctl);
+                                self.apply_control(ctl);
                                 // sempre depois do anterior (ao menos 1 ms), no relógio da captura
                                 let ts = ts0 + (at.elapsed().as_nanos() as i64 / 100).max(10_000);
                                 self.feed(&tex.0, ts)?;
@@ -421,7 +448,7 @@ impl Encoder {
                                 break;
                             }
                         }
-                        Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                        Err(RecvTimeoutError::Disconnected) => return Ok(Exit::Stopped),
                     }
                 }
             } else if kind == METransformHaveOutput.0 {
@@ -429,10 +456,10 @@ impl Encoder {
                     on_out(e);
                 }
             } else if kind == METransformDrainComplete.0 {
-                return Ok(());
+                return Ok(Exit::Stopped);
             }
         }
-        Ok(())
+        Ok(Exit::Stopped)
     }
 }
 

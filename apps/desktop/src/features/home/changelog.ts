@@ -24,6 +24,14 @@ export const changelogKey = (e: Pick<ChangeEntry, 'date' | 'time' | 'title'>) =>
 
 export const CHANGELOG: ChangeEntry[] = [
   {
+    date: '2026-12-19',
+    time: '16:00',
+    kind: 'correção',
+    icon: 'screen',
+    title: 'A transmissão de tela trava menos e volta sozinha',
+    body: 'Quando falta internet para quem transmite, o app de Windows agora reduz os quadros por segundo e, se precisar, a resolução, em vez de deixar a imagem parada e em blocos. Quando a internet melhora, a qualidade sobe de novo. Se a captura ou a placa de vídeo pararem de responder, a transmissão se refaz sozinha, e quem assiste com a imagem parada passa a receber o vídeo de novo sem precisar sair. No Windows 10, transmitir a tela inteira também ficou mais fluido.',
+  },
+  {
     date: '2026-12-18',
     time: '01:00',
     kind: 'melhoria',

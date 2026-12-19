@@ -4,8 +4,8 @@
 
 use std::io::{BufRead, Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,7 @@ use livekit::webrtc::video_source::{RtcVideoSource, VideoResolution};
 use serde::Deserialize;
 use serde_json::json;
 use windows::core::Interface;
-use windows::Win32::Graphics::Direct3D11::ID3D11Multithread;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Multithread};
 use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
@@ -31,7 +31,8 @@ use windows_capture::settings::{
 };
 use windows_capture::window::Window;
 
-use crate::encoder::{Config as EncConfig, Control, Dev, Encoder, Input, Tex};
+use crate::adapt::{Adapter, Level};
+use crate::encoder::{Config as EncConfig, Control, Dev, Encoder, Exit, Input, Tex};
 use crate::gpu::Converter;
 
 #[derive(Deserialize, Clone)]
@@ -89,6 +90,9 @@ pub(crate) struct Capture {
     json_out: bool,
     /// sem `MinUpdateInterval` no Windows (antes do 11 24H2) a captura chega no ritmo do monitor: o handler segura o fps
     pacer: Pacer,
+    /// fps com que a captura começou e o limite dela nesse fps
+    fps: u32,
+    pace: Option<Duration>,
 }
 
 /// Limite de fps na mão: quadros acima do pedido ficam de fora (tolerância de 1/4 de quadro para o ritmo do monitor não
@@ -101,6 +105,13 @@ pub(crate) struct Pacer {
 impl Pacer {
     pub(crate) fn new(iv: Option<Duration>) -> Self {
         Self { iv, due: None }
+    }
+
+    /// troca o limite sem perder a grade de tempo
+    pub(crate) fn set(&mut self, iv: Option<Duration>) {
+        if self.iv != iv {
+            *self = Self::new(iv);
+        }
     }
 
     /// este quadro entra?
@@ -172,6 +183,8 @@ impl GraphicsCaptureApiHandler for Capture {
             dropped: f.dropped,
             json_out: f.json_out,
             pacer: Pacer::new(pace),
+            fps: f.fps,
+            pace,
         })
     }
 
@@ -180,13 +193,28 @@ impl GraphicsCaptureApiHandler for Capture {
             control.stop();
             return Ok(());
         }
+        let level = *self.ctl.level.lock().unwrap();
+        if let Some(l) = level {
+            self.pacer.set(if l.fps < self.fps { Some(frame_interval(l.fps)) } else { self.pace });
+        }
         if !self.pacer.take(Instant::now()) {
             return Ok(());
         }
         let (w, h) = (frame.width(), frame.height());
-        let nv12 = self.conv.convert(frame.as_raw_texture(), w, h).map_err(|e| format!("conversão: {e}"))?;
+        // um erro aqui parava a captura em silêncio e o encoder repetia o último quadro para sempre
+        let conv = &mut self.conv;
+        let nv12 = level.map_or(Ok(()), |l| conv.resize(l)).and_then(|()| conv.convert(frame.as_raw_texture(), w, h));
+        let nv12 = match nv12 {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("conversão: {e}");
+                self.ctl.broken.store(true, Ordering::Release);
+                control.stop();
+                return Ok(());
+            }
+        };
         let ts = self.start.elapsed().as_nanos() as i64 / 100;
-        match self.tx.try_send(Input { tex: Tex(nv12), ts }) {
+        match self.tx.try_send(Input { tex: Tex(nv12), ts, size: self.conv.size() }) {
             Ok(()) => {}
             // o encoder está atrasado: este quadro fica de fora (melhor que acumular atraso)
             Err(TrySendError::Full(_)) => {
@@ -297,127 +325,31 @@ async fn run(cfg: Config, handle: tokio::runtime::Handle) -> i32 {
     say(json!({ "ev": "connected" }));
 
     // ---- vídeo: encoder primeiro (sem encoder de hardware, a live não sai por aqui)
-    let ctl = Arc::new(Control::default());
-    let (tx, rx) = sync_channel::<Input>(2);
-    let (dev_tx, dev_rx) = sync_channel::<Dev>(1);
-    let dropped = Arc::new(AtomicU64::new(0));
-    let flags = Flags {
-        width: cfg.width,
-        height: cfg.height,
-        fps: cfg.fps,
-        tx,
-        ctl: ctl.clone(),
-        start: Instant::now(),
-        dev_tx,
-        dropped: dropped.clone(),
-        json_out: true,
-    };
-    let (cursor, border, interval) = capture_options(cfg.cursor, cfg.fps);
-    macro_rules! settings {
-        ($item:expr) => {
-            Settings::new(
-                $item,
-                cursor,
-                border,
-                SecondaryWindowSettings::Default,
-                interval,
-                DirtyRegionSettings::Default,
-                ColorFormat::Bgra8,
-                flags,
-            )
-        };
-    }
-    // tela inteira sem a borda amarela no Windows 10: Desktop Duplication (se não abrir, WGC)
-    let dxgi = if !is_window && crate::dxgi::wanted() {
-        crate::dxgi::start(raw, flags.clone(), cfg.cursor)
-            .map_err(|e| eprintln!("duplicação indisponível, captura pela WGC: {e}"))
-            .ok()
-    } else {
-        None
-    };
-    let capture = if let Some(d) = dxgi {
-        Ok(Box::new(d) as Box<dyn std::any::Any>)
-    } else if is_window {
-        Capture::start_free_threaded(settings!(Window::from_raw_hwnd(raw as *mut _)))
-            .map(|c| Box::new(c) as Box<dyn std::any::Any>)
-            .map_err(|e| format!("{e:?}"))
-    } else {
-        Capture::start_free_threaded(settings!(Monitor::from_raw_hmonitor(raw as *mut _)))
-            .map(|c| Box::new(c) as Box<dyn std::any::Any>)
-            .map_err(|e| format!("{e:?}"))
-    };
-    if let Err(e) = &capture {
-        say(json!({ "ev": "error", "message": format!("captura não começou: {e}") }));
-        room.close().await.ok();
-        return 4;
-    }
-    let Ok(Dev(device)) = dev_rx.recv_timeout(Duration::from_secs(5)) else {
-        say(json!({ "ev": "error", "message": "captura sem device" }));
-        return 4;
-    };
-
     let video = NativeVideoSource::new_encoded(VideoResolution { width: cfg.width, height: cfg.height });
-    let enc_cfg = EncConfig { width: cfg.width, height: cfg.height, fps: cfg.fps, bitrate: cfg.bitrate, gop_sec: 4 };
-    let (name_tx, name_rx) = sync_channel::<Result<String, String>>(1);
-    let frames = Arc::new(AtomicU64::new(0));
-    let bytes = Arc::new(AtomicU64::new(0));
-    let keys = Arc::new(AtomicU64::new(0));
-    let enc_thread = {
-        let (ctl, video, frames, bytes, keys) = (ctl.clone(), video.clone(), frames.clone(), bytes.clone(), keys.clone());
-        let max_bps = cfg.bitrate as u64;
-        std::thread::spawn(move || {
-            let enc = match Encoder::new(&device, enc_cfg) {
-                Ok(e) => e,
-                Err(e) => {
-                    let _ = name_tx.send(Err(format!("{e}")));
-                    ctl.stop.store(true, Ordering::Release);
-                    return;
-                }
-            };
-            let _ = name_tx.send(Ok(enc.name.clone()));
-            let res = enc.run(rx, ctl.clone(), |out| {
-                frames.fetch_add(1, Ordering::Relaxed);
-                bytes.fetch_add(out.data.len() as u64, Ordering::Relaxed);
-                if out.key {
-                    keys.fetch_add(1, Ordering::Relaxed);
-                }
-                video.capture_encoded_frame(&EncodedVideoFrame {
-                    codec: EncodedVideoCodec::H264,
-                    payload: &out.data,
-                    timestamp_us: out.ts_us,
-                    frame_type: if out.key { EncodedFrameType::Key } else { EncodedFrameType::Delta },
-                    resolution: VideoResolution { width: enc_cfg.width, height: enc_cfg.height },
-                    frame_metadata: None,
-                });
-                // a rede pede quadro-chave (alguém entrou, perdeu pacote) e ajusta o bitrate (banda estimada)
-                if video.take_keyframe_request() {
-                    ctl.force_key.store(true, Ordering::Release);
-                }
-                if let Some(rc) = video.take_rate_control_request() {
-                    ctl.bitrate.store(rc.target_bitrate_bps.clamp(500_000, max_bps), Ordering::Release);
-                }
-            });
-            if let Err(e) = res {
-                say(json!({ "ev": "error", "message": format!("encoder: {e}") }));
+    let start = Instant::now();
+    let adapter = Adapter::new(cfg.width, cfg.height, cfg.fps, cfg.bitrate as u64, start);
+    let shared = Arc::new(Shared {
+        video: video.clone(),
+        start,
+        adapter: Mutex::new(adapter),
+        target: AtomicU64::new(cfg.bitrate as u64),
+        frames: AtomicU64::new(0),
+        bytes: AtomicU64::new(0),
+        keys: AtomicU64::new(0),
+        dropped: Arc::new(AtomicU64::new(0)),
+    });
+    let mut pipeline = match Pipeline::start(&cfg, is_window, raw, &shared) {
+        Ok(p) => p,
+        Err(f) => {
+            match f.code {
+                Some(code) => say(json!({ "ev": "error", "code": code, "message": f.message })),
+                None => say(json!({ "ev": "error", "message": f.message })),
             }
-            ctl.stop.store(true, Ordering::Release);
-        })
-    };
-    let encoder_name = match name_rx.recv_timeout(Duration::from_secs(10)) {
-        Ok(Ok(n)) => n,
-        Ok(Err(e)) => {
-            say(json!({ "ev": "error", "code": "no-hw-encoder", "message": e }));
-            ctl.stop.store(true, Ordering::Release);
             room.close().await.ok();
-            return 5;
-        }
-        Err(_) => {
-            say(json!({ "ev": "error", "message": "encoder não respondeu" }));
-            ctl.stop.store(true, Ordering::Release);
-            room.close().await.ok();
-            return 5;
+            return f.exit;
         }
     };
+    let encoder_name = pipeline.encoder_name.clone();
 
     let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(video));
     let vopts = TrackPublishOptions {
@@ -431,7 +363,7 @@ async fn run(cfg: Config, handle: tokio::runtime::Handle) -> i32 {
     };
     if let Err(e) = room.local_participant().publish_track(LocalTrack::Video(track), vopts).await {
         say(json!({ "ev": "error", "message": format!("não publicou o vídeo: {e}") }));
-        ctl.stop.store(true, Ordering::Release);
+        pipeline.stop();
         room.close().await.ok();
         return 6;
     }
@@ -461,7 +393,8 @@ async fn run(cfg: Config, handle: tokio::runtime::Handle) -> i32 {
     say(json!({ "ev": "publishing", "encoder": encoder_name, "audio": audio_child.is_some() }));
 
     // ---- "stop" no stdin (ou stdin fechado: o app caiu) encerra
-    let stop_flag = ctl.clone();
+    let quit = Arc::new(AtomicBool::new(false));
+    let stop_flag = quit.clone();
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         for line in stdin.lock().lines() {
@@ -471,25 +404,51 @@ async fn run(cfg: Config, handle: tokio::runtime::Handle) -> i32 {
                 Err(_) => break,
             }
         }
-        stop_flag.stop.store(true, Ordering::Release);
+        stop_flag.store(true, Ordering::Release);
     });
 
-    // ---- laço: números a cada 2 s, sala caída ou fim
+    // ---- laço: a cada 500 ms vigia a captura e o encoder; a cada 2 s, os números; sala caída ou fim
     let audio_child = Arc::new(Mutex::new(audio_child));
-    let mut tick = tokio::time::interval(Duration::from_secs(2));
-    let mut last = (0u64, 0u64, Instant::now());
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    let mut last = (shared.frames.load(Ordering::Relaxed), shared.bytes.load(Ordering::Relaxed), Instant::now());
+    let mut restarts: Vec<Instant> = Vec::new();
     let reason = loop {
         tokio::select! {
             _ = tick.tick() => {
-                if ctl.stop.load(Ordering::Acquire) { break "stopped"; }
-                let (f, b) = (frames.load(Ordering::Relaxed), bytes.load(Ordering::Relaxed));
-                let dt = last.2.elapsed().as_secs_f64().max(0.001);
+                // `dead`: nós mesmos paramos e a captura nova não abriu (não é pedido para encerrar)
+                if quit.load(Ordering::Acquire) || (!pipeline.dead && pipeline.ctl.stop.load(Ordering::Acquire)) { break "stopped"; }
+                // entre uma tentativa que falhou e a próxima, um tempo para a placa ou a tela voltarem
+                let waiting = pipeline.dead && restarts.last().is_some_and(|t| t.elapsed() < RETRY_AFTER);
+                if !waiting && pipeline.stalled(&shared) {
+                    restarts.retain(|t| t.elapsed() < RESTART_WINDOW);
+                    if restarts.len() >= RESTART_LIMIT {
+                        say(json!({ "ev": "error", "message": "a captura ou o encoder pararam de responder" }));
+                        break "stalled";
+                    }
+                    restarts.push(Instant::now());
+                    say(json!({ "ev": "warn", "message": "a transmissão travou, refazendo a captura" }));
+                    pipeline.stop();
+                    // sem captura nova, a antiga fica parada e tenta de novo daqui a pouco (até o limite)
+                    match tokio::task::block_in_place(|| Pipeline::start(&cfg, is_window, raw, &shared)) {
+                        Ok(p) => pipeline = p,
+                        Err(f) => say(json!({ "ev": "warn", "message": format!("não refez a captura: {}", f.message) })),
+                    }
+                }
+                let dt = last.2.elapsed().as_secs_f64();
+                if dt < 1.9 { continue; }
+                let (f, b) = (shared.frames.load(Ordering::Relaxed), shared.bytes.load(Ordering::Relaxed));
+                let level = shared.adapter.lock().unwrap().level();
                 say(json!({
                     "ev": "stats",
                     "fps": ((f - last.0) as f64 / dt * 10.0).round() / 10.0,
                     "kbps": ((b - last.1) as f64 * 8.0 / dt / 1000.0).round(),
-                    "keyframes": keys.load(Ordering::Relaxed),
-                    "dropped": dropped.load(Ordering::Relaxed),
+                    "keyframes": shared.keys.load(Ordering::Relaxed),
+                    "dropped": shared.dropped.load(Ordering::Relaxed),
+                    "targetKbps": shared.target.load(Ordering::Relaxed) / 1000,
+                    "width": level.width,
+                    "height": level.height,
+                    "maxFps": level.fps,
+                    "restarts": restarts.len(),
                 }));
                 last = (f, b, Instant::now());
             }
@@ -499,14 +458,238 @@ async fn run(cfg: Config, handle: tokio::runtime::Handle) -> i32 {
             }
         }
     };
-    ctl.stop.store(true, Ordering::Release);
     if let Some(mut c) = audio_child.lock().unwrap().take() {
         drop(c.stdin.take());
         let _ = c.kill();
     }
-    let _ = enc_thread.join();
-    drop(capture);
+    pipeline.stop();
     room.close().await.ok();
     say(json!({ "ev": "ended", "reason": reason }));
     0
+}
+
+/// sem sinal do encoder por este tempo, ele é dado como travado
+const STALL_AFTER: Duration = Duration::from_secs(5);
+const RESTART_LIMIT: usize = 3;
+const RESTART_WINDOW: Duration = Duration::from_secs(120);
+const RETRY_AFTER: Duration = Duration::from_secs(3);
+
+/// o que continua de pé quando a captura e o encoder são refeitos
+struct Shared {
+    video: NativeVideoSource,
+    start: Instant,
+    adapter: Mutex<Adapter>,
+    /// última banda pedida pelo LiveKit (bps)
+    target: AtomicU64,
+    frames: AtomicU64,
+    bytes: AtomicU64,
+    keys: AtomicU64,
+    dropped: Arc<AtomicU64>,
+}
+
+struct Failure {
+    message: String,
+    code: Option<&'static str>,
+    exit: i32,
+}
+
+/// a captura e a thread do encoder
+struct Pipeline {
+    ctl: Arc<Control>,
+    capture: Option<Box<dyn std::any::Any>>,
+    encoder: Option<std::thread::JoinHandle<()>>,
+    encoder_name: String,
+    /// já foi parado: só serve para ser substituído
+    dead: bool,
+}
+
+impl Pipeline {
+    /// encoder morto ou mudo, ou captura quebrada
+    fn stalled(&self, shared: &Shared) -> bool {
+        if self.dead || self.ctl.broken.load(Ordering::Acquire) {
+            return true;
+        }
+        let beat = self.ctl.beat.load(Ordering::Acquire);
+        beat > 0 && shared.start.elapsed().saturating_sub(Duration::from_millis(beat)) > STALL_AFTER
+    }
+
+    /// encerra sem esperar para sempre: um encoder travado dentro do driver nunca volta, e a thread dele fica para trás
+    fn stop(&mut self) {
+        self.dead = true;
+        self.ctl.stop.store(true, Ordering::Release);
+        drop(self.capture.take());
+        if let Some(t) = self.encoder.take() {
+            let until = Instant::now() + Duration::from_secs(2);
+            while !t.is_finished() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if t.is_finished() {
+                let _ = t.join();
+            }
+        }
+    }
+
+    fn start(cfg: &Config, is_window: bool, raw: usize, shared: &Arc<Shared>) -> Result<Self, Failure> {
+        let fail = |exit, message: String| Failure { message, code: None, exit };
+        let ctl = Arc::new(Control::default());
+        // a captura já começa no degrau em que a transmissão estava
+        let level = shared.adapter.lock().unwrap().level();
+        *ctl.level.lock().unwrap() = Some(level);
+        let (tx, rx) = sync_channel::<Input>(2);
+        let (dev_tx, dev_rx) = sync_channel::<Dev>(1);
+        let flags = Flags {
+            width: cfg.width,
+            height: cfg.height,
+            fps: cfg.fps,
+            tx,
+            ctl: ctl.clone(),
+            start: shared.start,
+            dev_tx,
+            dropped: shared.dropped.clone(),
+            json_out: true,
+        };
+        let (cursor, border, interval) = capture_options(cfg.cursor, cfg.fps);
+        macro_rules! settings {
+            ($item:expr) => {
+                Settings::new(
+                    $item,
+                    cursor,
+                    border,
+                    SecondaryWindowSettings::Default,
+                    interval,
+                    DirtyRegionSettings::Default,
+                    ColorFormat::Bgra8,
+                    flags,
+                )
+            };
+        }
+        // tela inteira sem a borda amarela no Windows 10: Desktop Duplication (se não abrir, WGC)
+        let dxgi = if !is_window && crate::dxgi::wanted() {
+            crate::dxgi::start(raw, flags.clone(), cfg.cursor)
+                .map_err(|e| eprintln!("duplicação indisponível, captura pela WGC: {e}"))
+                .ok()
+        } else {
+            None
+        };
+        let capture = if let Some(d) = dxgi {
+            Ok(Box::new(d) as Box<dyn std::any::Any>)
+        } else if is_window {
+            Capture::start_free_threaded(settings!(Window::from_raw_hwnd(raw as *mut _)))
+                .map(|c| Box::new(c) as Box<dyn std::any::Any>)
+                .map_err(|e| format!("{e:?}"))
+        } else {
+            Capture::start_free_threaded(settings!(Monitor::from_raw_hmonitor(raw as *mut _)))
+                .map(|c| Box::new(c) as Box<dyn std::any::Any>)
+                .map_err(|e| format!("{e:?}"))
+        };
+        let capture = capture.map_err(|e| fail(4, format!("captura não começou: {e}")))?;
+        let Ok(Dev(device)) = dev_rx.recv_timeout(Duration::from_secs(5)) else {
+            return Err(fail(4, "captura sem device".into()));
+        };
+
+        let (name_tx, name_rx) = sync_channel::<Result<String, String>>(1);
+        let encoder = {
+            let (ctl, shared) = (ctl.clone(), shared.clone());
+            let gop_sec = 4;
+            let max_bps = cfg.bitrate;
+            std::thread::spawn(move || encode(device, rx, ctl, shared, max_bps, gop_sec, name_tx))
+        };
+        let mut pipeline = Self { ctl, capture: Some(capture), encoder: Some(encoder), encoder_name: String::new(), dead: false };
+        match name_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Ok(name)) => {
+                pipeline.encoder_name = name;
+                Ok(pipeline)
+            }
+            Ok(Err(message)) => {
+                pipeline.stop();
+                Err(Failure { message, code: Some("no-hw-encoder"), exit: 5 })
+            }
+            Err(_) => {
+                pipeline.stop();
+                Err(fail(5, "encoder não respondeu".into()))
+            }
+        }
+    }
+}
+
+/// a thread do encoder: um encoder por degrau, até parar ou quebrar
+fn encode(
+    device: ID3D11Device,
+    rx: Receiver<Input>,
+    ctl: Arc<Control>,
+    shared: Arc<Shared>,
+    max_bps: u32,
+    gop_sec: u32,
+    name_tx: SyncSender<Result<String, String>>,
+) {
+    let mut level = shared.adapter.lock().unwrap().level();
+    let mut first: Option<Input> = None;
+    let mut announced = false;
+    loop {
+        let bitrate = level.floor_bps().max(shared.target.load(Ordering::Relaxed)).min(max_bps as u64) as u32;
+        let enc_cfg = EncConfig { width: level.width, height: level.height, fps: level.fps, bitrate, gop_sec };
+        let enc = match Encoder::new(&device, enc_cfg) {
+            Ok(e) => e,
+            Err(e) => {
+                if announced {
+                    eprintln!("encoder: {e}");
+                    ctl.broken.store(true, Ordering::Release);
+                } else {
+                    let _ = name_tx.send(Err(format!("{e}")));
+                }
+                return;
+            }
+        };
+        if !announced {
+            announced = true;
+            let _ = name_tx.send(Ok(enc.name.clone()));
+        }
+        let mut asked = bitrate as u64;
+        let res = enc.run(&rx, first.take(), &ctl, shared.start, |out| {
+            // encoder abandonado (travou e voltou depois): o que sair dele não vai mais para a rede
+            if ctl.stop.load(Ordering::Acquire) {
+                return;
+            }
+            shared.frames.fetch_add(1, Ordering::Relaxed);
+            shared.bytes.fetch_add(out.data.len() as u64, Ordering::Relaxed);
+            if out.key {
+                shared.keys.fetch_add(1, Ordering::Relaxed);
+            }
+            shared.video.capture_encoded_frame(&EncodedVideoFrame {
+                codec: EncodedVideoCodec::H264,
+                payload: &out.data,
+                timestamp_us: out.ts_us,
+                frame_type: if out.key { EncodedFrameType::Key } else { EncodedFrameType::Delta },
+                resolution: VideoResolution { width: out.width, height: out.height },
+                frame_metadata: None,
+            });
+            // a rede pede quadro-chave (alguém entrou, perdeu pacote) e informa a banda estimada
+            if shared.video.take_keyframe_request() {
+                ctl.force_key.store(true, Ordering::Release);
+            }
+            if let Some(rc) = shared.video.take_rate_control_request() {
+                shared.target.store(rc.target_bitrate_bps, Ordering::Relaxed);
+            }
+            let mut adapter = shared.adapter.lock().unwrap();
+            let want = adapter.update(shared.target.load(Ordering::Relaxed), Instant::now());
+            *ctl.level.lock().unwrap() = Some(adapter.level());
+            if want != asked {
+                asked = want;
+                ctl.bitrate.store(want, Ordering::Release);
+            }
+        });
+        match res {
+            Ok(Exit::Resize(input)) => {
+                let (width, height, fps) = input.size;
+                level = Level { width, height, fps };
+                first = Some(input);
+            }
+            Ok(Exit::Stopped) => return,
+            Err(e) => {
+                eprintln!("encoder: {e}");
+                ctl.broken.store(true, Ordering::Release);
+                return;
+            }
+        }
+    }
 }

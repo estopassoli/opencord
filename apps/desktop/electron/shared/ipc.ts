@@ -246,7 +246,21 @@ export interface NativeFeedArgs {
 
 /** avisos do processo da live nativa */
 export type NativeLiveEvent =
-  | { ev: 'stats'; fps: number; kbps: number; keyframes: number; dropped: number }
+  | {
+      ev: 'stats';
+      fps: number;
+      kbps: number;
+      keyframes: number;
+      dropped: number;
+      /** banda que o LiveKit estima para o envio */
+      targetKbps?: number;
+      /** tamanho e teto de fps em uso: caem quando falta banda */
+      width?: number;
+      height?: number;
+      maxFps?: number;
+      /** vezes em que a captura foi refeita nos últimos 2 minutos */
+      restarts?: number;
+    }
   | { ev: 'ended'; reason: string }
   | { ev: 'error'; code?: string; message: string }
   | { ev: 'warn'; message: string }

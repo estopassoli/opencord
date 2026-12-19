@@ -50,8 +50,15 @@ pub(crate) struct DxgiCapture {
 impl Drop for DxgiCapture {
     fn drop(&mut self) {
         self.halt.store(true, Ordering::Release);
+        // espera soltar a duplicação (só dá para abrir outra depois), sem ficar preso numa chamada da placa que travou
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            let until = Instant::now() + Duration::from_secs(2);
+            while !t.is_finished() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if t.is_finished() {
+                let _ = t.join();
+            }
         }
     }
 }
@@ -166,6 +173,9 @@ impl Duplicator {
                 // troca de resolução, tela de UAC, jogo em tela cheia exclusiva…: a duplicação precisa ser refeita
                 Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
                     while !halt.load(Ordering::Acquire) && !flags.ctl.stop.load(Ordering::Acquire) {
+                        if self.lost_device(flags) {
+                            return;
+                        }
                         if let Ok(Some(d)) = duplicate(&self.device, self.hmon) {
                             self.dup = d;
                             break;
@@ -175,18 +185,35 @@ impl Duplicator {
                 }
                 Err(e) => {
                     eprintln!("error duplicação: {e}");
+                    if self.lost_device(flags) {
+                        return;
+                    }
                     std::thread::sleep(Duration::from_millis(100));
                 }
             }
         }
     }
 
+    /// a placa foi reiniciada ou removida: esta captura não volta sozinha, a live precisa refazer tudo
+    fn lost_device(&self, flags: &Flags) -> bool {
+        let lost = unsafe { self.device.GetDeviceRemovedReason() }.is_err();
+        if lost {
+            flags.ctl.broken.store(true, Ordering::Release);
+        }
+        lost
+    }
+
     fn next(&mut self, flags: &Flags) -> windows::core::Result<()> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut res: Option<IDXGIResource> = None;
-        match unsafe { self.dup.AcquireNextFrame(100, &mut info, &mut res) } {
+        // sem esperar dentro da chamada: com a proteção de multithread ligada, o AcquireNextFrame segura o device
+        // enquanto espera, e o encoder (mesma placa) ficava parado junto, descartando quadros
+        match unsafe { self.dup.AcquireNextFrame(0, &mut info, &mut res) } {
             Ok(()) => {}
-            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(()),
+            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(2));
+                return Ok(());
+            }
             Err(e) => return Err(e),
         }
         // a imagem é copiada e o quadro devolvido na hora (segurar atrasa o DWM)
@@ -210,9 +237,13 @@ impl Duplicator {
         if self.cursor {
             self.draw_cursor(&canvas);
         }
+        if let Some(level) = *flags.ctl.level.lock().unwrap() {
+            self.conv.resize(level)?;
+            self.pacer.set(Some(frame_interval(level.fps)));
+        }
         let nv12 = self.conv.convert(&canvas, w, h)?;
         let ts = flags.start.elapsed().as_nanos() as i64 / 100;
-        match flags.tx.try_send(Input { tex: Tex(nv12), ts }) {
+        match flags.tx.try_send(Input { tex: Tex(nv12), ts, size: self.conv.size() }) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 flags.dropped.fetch_add(1, Ordering::Relaxed);

@@ -34,11 +34,13 @@ import {
   Track,
   TrackEvent,
   type VideoCodec,
+  ConnectionState,
 } from 'livekit-client';
 import { MicProcessor, micProcessorName } from './noise';
 import { PreviewReceiver, startPreviewSender } from './preview';
 import { SceneCompositor } from './compositor';
 import { canUseNativeFeed, feedBitrate, startNativeFeed, type NativeFeed } from './nativeFeed';
+import { StallWatch } from './stall-watch';
 import { SystemAudio } from './system-audio';
 import { screenLayer, type Scene } from '../lib/scenes';
 import { bridge } from '../lib/bridge';
@@ -145,6 +147,18 @@ export interface AudioPrefs {
   outputVolume: number;
 }
 
+/** pausa entre cancelar e assinar de novo uma live parada: o servidor precisa soltar a trilha antiga */
+const RESUBSCRIBE_AFTER_MS = 500;
+
+/** o elemento está visível? (fora da tela o adaptiveStream para o vídeo de propósito) */
+function onScreen(el: HTMLMediaElement) {
+  const doc = el.ownerDocument;
+  const r = el.getBoundingClientRect();
+  const view = doc.defaultView;
+  if (!view || doc.visibilityState !== 'visible' || r.width === 0 || r.height === 0) return false;
+  return r.bottom > 0 && r.right > 0 && r.top < view.innerHeight && r.left < view.innerWidth;
+}
+
 /**
  * Navegador de celular (ADR-0035): nada de AudioContext no caminho da voz. O iOS suspende contextos de áudio quando
  * o app sai da frente; com o mixer Web Audio o áudio dos outros sumia, com o RNNoise (worklet) e o gate de voz
@@ -192,6 +206,7 @@ export class VoiceEngine {
   private prefs: AudioPrefs;
   private vadTimer: ReturnType<typeof setInterval> | null = null;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly stalls = new StallWatch();
   private vadCtx: AudioContext | null = null;
   /** live nativa em andamento (ADR-0062): o processo `oc-live` publica como `<eu>:live` */
   private native: { audio: boolean; off: () => void } | null = null;
@@ -354,6 +369,7 @@ export class VoiceEngine {
     this.speaking.clear();
     this.speakingSet.clear();
     this.watching.clear();
+    this.stalls.keep(this.watching);
     this.cb.onParticipants([]);
   }
 
@@ -1034,7 +1050,8 @@ export class VoiceEngine {
     });
     const off = live.onEvent((e) => {
       if (!this.native) return;
-      if (e.ev === 'stats') this.note(`live ${e.fps} fps ${e.kbps} kbps`);
+      if (e.ev === 'stats') this.note(`live ${e.fps} fps ${e.kbps} kbps ${e.height ?? '?'}p`);
+      if (e.ev === 'warn') this.note(`live ${e.message}`);
       // a janela fechou, a sala caiu ou o processo saiu: a live acabou
       if (e.ev === 'ended' || e.ev === 'exited') this.cb.onStreamEnded();
     });
@@ -1474,7 +1491,36 @@ export class VoiceEngine {
     this.statsTimer = setInterval(() => {
       void this.collectStats();
       void this.sampleHistory();
+      void this.checkStalls();
     }, 2000);
+  }
+
+  /** Lives assistidas cuja imagem parou: assina o vídeo de novo (ver stall-watch.ts). */
+  private async checkStalls() {
+    this.stalls.keep(this.watching);
+    for (const id of this.watching) {
+      const holder = this.streamHolder(id);
+      const pub = holder?.getTrackPublication(Track.Source.ScreenShare) as RemoteTrackPublication | undefined;
+      if (!pub) continue;
+      const track = pub.track;
+      let frames = 0;
+      const report = await track?.getRTCStatsReport().catch(() => undefined);
+      report?.forEach((x: Record<string, unknown>) => {
+        if (x.type === 'inbound-rtp' && typeof x.framesDecoded === 'number') frames = x.framesDecoded;
+      });
+      const expected =
+        this.room?.state === ConnectionState.Connected &&
+        !pub.isMuted &&
+        track?.streamState !== Track.StreamState.Paused &&
+        (track?.attachedElements.some(onScreen) ?? false);
+      if (!this.stalls.sample(id, { frames, expected }, performance.now())) continue;
+      this.note(`live-stalled ${id.slice(-4)}`);
+      pub.setSubscribed(false);
+      setTimeout(() => {
+        // pode ter deixado de assistir nesse meio tempo
+        if (this.watching.has(id) || this.recordAll) pub.setSubscribed(true);
+      }, RESUBSCRIBE_AFTER_MS);
+    }
   }
 
   private async collectStats() {
