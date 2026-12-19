@@ -858,12 +858,11 @@ export class VoiceEngine {
     codec: VideoCodec,
     bitrate: StreamBitrateLevel = 'high',
     scene: Scene | null = null,
-    opts: { hideCursor?: boolean } = {},
   ): Promise<{ audioPublished: boolean }> {
     if (!this.room) throw new Error('não conectado');
     // app em Tauri: a live sai do processo nativo (fora do WebView). Com cena, a composição é aqui (abaixo).
     if (bridge?.nativeLive && this.cb.liveToken && sourceId && !scene) {
-      const r = await this.startNative(sourceId, withAudio, profileId, bitrate, opts).catch((e: unknown) => {
+      const r = await this.startNative(sourceId, withAudio, profileId, bitrate).catch((e: unknown) => {
         // placa sem encoder H.264: segue pela captura do WebView, como antes
         const msg = e instanceof Error ? e.message : String(e);
         if (msg.startsWith('no-hw-encoder') || msg === 'no-live-token') return null;
@@ -894,7 +893,8 @@ export class VoiceEngine {
           fps: profile.fps,
           bitrate: feedBitrate(maxBitrate),
           keyEverySec: 1,
-          cursor: !opts.hideCursor,
+          // o cursor vai como o Windows o mostra: jogo que esconde o mouse já sai sem ele
+          cursor: true,
         },
         () => this.cb.onStreamEnded(),
       ).catch((e: unknown) => {
@@ -918,8 +918,6 @@ export class VoiceEngine {
             // cada 1/60 s e, com a variação de tempo, perde quadros novos: medido no E2E golive-fps, 57,7 quadros distintos
             // no espectador com 60 pedidos × 59,5 com 120 (conteúdo a 60 e a 120 fps, com e sem cena).
             frameRate: { ideal: profile.fps * 2, max: profile.fps * 2 },
-            // restrição padrão da captura de tela (`cursor`); navegador que não a conhece simplesmente ignora
-            ...(opts.hideCursor ? { cursor: 'never' } : {}),
           } as MediaTrackConstraints,
           // restrictOwnAudio: exclui as vozes da chamada tocadas pelo próprio OpenCord (evita eco para quem assiste)
           audio: chromiumAudio
@@ -1040,7 +1038,6 @@ export class VoiceEngine {
     withAudio: boolean,
     profileId: StreamProfileId,
     bitrate: StreamBitrateLevel,
-    opts: { hideCursor?: boolean },
   ): Promise<{ audioPublished: boolean }> {
     const live = bridge?.nativeLive;
     if (!live || !this.cb.liveToken) throw new Error('live nativa indisponível');
@@ -1067,7 +1064,7 @@ export class VoiceEngine {
         fps: profile.fps,
         bitrate: streamBitrate(profile.id, bitrate),
         audio: withAudio,
-        cursor: !opts.hideCursor,
+        cursor: true,
       });
       const focus = () => this.syncOwnPreview();
       document.addEventListener('visibilitychange', focus);
