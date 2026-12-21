@@ -206,10 +206,15 @@ jobs:
           prev=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1 --json tagName -q '.[0].tagName' || true)
           node repo/apps/desktop/scripts/release-notes.mjs --markdown --repo repo --to "$GITHUB_SHA" ${prev:+--from "$prev"} > notes.md
           cat notes.md
-          gh release create "v$APP_VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "OpenCord $APP_VERSION" --notes-file notes.md \
-            dist/*.exe dist/*.dmg dist/*.AppImage dist/*.deb
-          echo "Release v$APP_VERSION criada" >> "$GITHUB_STEP_SUMMARY"
+          # repetir o job (re-run) não falha se a release já existe
+          if gh release view "v$APP_VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release v$APP_VERSION já existe; pulando a criação" >> "$GITHUB_STEP_SUMMARY"
+          else
+            gh release create "v$APP_VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "OpenCord $APP_VERSION" --notes-file notes.md \
+              dist/*.exe dist/*.dmg dist/*.AppImage dist/*.deb
+            echo "Release v$APP_VERSION criada" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Enviar por SSH (rrsync só-escrita)
         if: env.SSH_KEY != ''
         shell: bash
@@ -223,6 +228,14 @@ jobs:
           # destino relativo à pasta fixada pelo rrsync no servidor; o rsync grava em arquivo temporário oculto e
           # renomeia no fim, então a API nunca serve um instalador pela metade
           # --omit-dir-times: a pasta do volume é do root; o usuário só grava arquivos (não muda a data da pasta)
-          rsync -rt --omit-dir-times --chmod=F644 -e "ssh -i ~/.ssh/id_downloads -o StrictHostKeyChecking=yes -o BatchMode=yes" \
-            dist/ "$SSH_USER@$SSH_HOST:"
+          # tenta até 5 vezes com espera crescente: a porta 22 do servidor já estourou o tempo uma vez
+          ok=0
+          for i in 1 2 3 4 5; do
+            if rsync -rt --omit-dir-times --chmod=F644 \
+              -e "ssh -i ~/.ssh/id_downloads -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4" \
+              dist/ "$SSH_USER@$SSH_HOST:"; then ok=1; break; fi
+            echo "::warning::envio por SSH falhou (tentativa $i de 5)"
+            sleep $((i * 20))
+          done
+          [ "$ok" = 1 ] || { echo "::error::envio por SSH falhou nas 5 tentativas"; exit 1; }
           echo "Publicado $APP_VERSION em $SSH_HOST" >> "$GITHUB_STEP_SUMMARY"
