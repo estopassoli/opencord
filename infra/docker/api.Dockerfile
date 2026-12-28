@@ -4,7 +4,7 @@ FROM node:24-bookworm-slim AS build
 WORKDIR /repo
 # corepack não encontra o pnpm 12; instala a versão exata do packageManager.
 # openssl: o prisma generate escolhe o engine pela versão do openssl (sem ele, gera o de 1.1 e o runtime tem 3.x).
-RUN npm install -g pnpm@12.4.1 && apt-get update && apt-get install -y --no-install-recommends openssl && rm -rf /var/lib/apt/lists/*
+RUN npm install -g pnpm@12.10.0 && apt-get update && apt-get install -y --no-install-recommends openssl && rm -rf /var/lib/apt/lists/*
 COPY pnpm-lock.yaml pnpm-workspace.yaml package.json turbo.json tsconfig.base.json ./
 COPY packages/contracts/package.json packages/contracts/
 COPY packages/db/package.json packages/db/

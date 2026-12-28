@@ -5,7 +5,7 @@
 FROM node:24-bookworm-slim AS build
 WORKDIR /repo
 # corepack não encontra o pnpm 12; instala a versão exata do packageManager
-RUN npm install -g pnpm@12.4.1
+RUN npm install -g pnpm@12.10.0
 # Só o renderer é buildado aqui: o binário do Electron (devDependency) não é necessário.
 ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1
 COPY pnpm-lock.yaml pnpm-workspace.yaml package.json turbo.json tsconfig.base.json ./

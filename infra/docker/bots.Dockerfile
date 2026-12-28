@@ -5,7 +5,7 @@
 # DATA_DIR=/data (volume com o SQLite dos bots).
 FROM node:24-bookworm-slim AS build
 WORKDIR /repo
-RUN npm install -g pnpm@12.4.1
+RUN npm install -g pnpm@12.10.0
 COPY pnpm-lock.yaml pnpm-workspace.yaml package.json turbo.json tsconfig.base.json ./
 COPY packages/contracts/package.json packages/contracts/
 COPY packages/bot-sdk/package.json packages/bot-sdk/

@@ -3,7 +3,7 @@
   "private": true,
   "description": "OpenCord — chat, voz e Go Live self-hosted e open source para grupos de amigos.",
   "license": "AGPL-3.0-only",
-  "packageManager": "pnpm@12.4.1",
+  "packageManager": "pnpm@12.10.0",
   "engines": {
     "node": ">=24.0.0"
   },
